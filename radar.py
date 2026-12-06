@@ -206,6 +206,9 @@ def score_all(posts, cfg, api_key, gemini=call_gemini):
         print(f"  AI: scoring posts {i + 1}-{i + len(chunk)} of {len(posts)}")
         with ThreadPoolExecutor(max_workers=size) as pool:
             outs = list(pool.map(lambda p: score_post(p, cfg, api_key, gemini), chunk))
+        for p, (res, err) in zip(chunk, outs):
+            if res is None:
+                print(f"    AI failed: {p['title'][:50]} -> {err[:200]}")
         results += [(p, res, err) for p, (res, err) in zip(chunk, outs)]
         bad_groups = bad_groups + 1 if all(res is None for res, _ in outs) else 0
         if bad_groups >= 2:
