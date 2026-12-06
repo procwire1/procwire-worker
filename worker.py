@@ -9,7 +9,9 @@ import radar
 
 URL = os.getenv("SUPABASE_URL", "").rstrip("/") + "/rest/v1"
 KEY = os.getenv("SUPABASE_SERVICE_KEY", "")
-H = {"apikey": KEY, "Authorization": f"Bearer {KEY}", "Content-Type": "application/json"}
+H = {"apikey": KEY, "Content-Type": "application/json"}
+if not KEY.startswith("sb_"):  # old-style JWT service_role key also needs the Authorization header
+    H["Authorization"] = f"Bearer {KEY}"
 
 
 def sb(method, path, headers=None, **kw):
