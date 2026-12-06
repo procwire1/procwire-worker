@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""Niche Radar - watch RSS feeds, score buying intent with Gemini, alert on Telegram."""
+import argparse
+import functools
+import html
+import json
+import os
+import re
+import smtplib
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from email.message import EmailMessage
+from pathlib import Path
+
+import feedparser
+import requests
+import yaml
+
+ROOT = Path(__file__).parent
+SEEN_FILE = ROOT / "state" / "seen.json"
+MAX_SEEN = 5000
+print = functools.partial(print, flush=True)  # show logs live in GitHub
+UA = "Mozilla/5.0 (compatible; NicheRadar/1.0)"
+
+SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "score": {"type": "INTEGER"},
+        "pain_point": {"type": "STRING"},
+        "suggested_reply": {"type": "STRING"},
+    },
+    "required": ["score", "pain_point", "suggested_reply"],
+}
+SYSTEM_PROMPT = (
+    "You judge sales leads honestly. Never inflate a score. "
+    "Write replies like a helpful person, not a salesperson."
+)
+
+
+# ---------- config & small helpers ----------
+def load_config(path=None):
+    with open(path or ROOT / "config.yaml", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    cfg.setdefault("min_score", 7)
+    cfg.setdefault("feed_retry_wait_seconds", 10)
+    cfg.setdefault("ai_retry_wait_seconds", 30)
+    ai = cfg.setdefault("ai", {})
+    ai.setdefault("batch_size", 2)
+    ai.setdefault("batch_delay_seconds", 10)
+    if isinstance(cfg.get("keywords"), list):
+        cfg["keywords"] = ",".join(cfg["keywords"])
+    return cfg
+
+
+def parse_feed_lines(lines):
+    """['url | kw1,kw2', 'url2'] -> [{'rss_url':..., 'feed_keywords':...}]"""
+    if isinstance(lines, str):
+        lines = lines.splitlines()
+    out = []
+    for line in lines:
+        line = str(line).strip()
+        if not line:
+            continue
+        url, _, kws = line.partition("|")
+        out.append({"rss_url": url.strip(), "feed_keywords": kws.strip()})
+    return out
+
+
+def esc(s):
+    return html.escape(str(s or ""), quote=False)
+
+
+def strip_html(s):
+    s = re.sub(r"<(script|style).*?</\1>", " ", s or "", flags=re.S | re.I)
+    s = re.sub(r"<[^>]+>", " ", s)
+    return re.sub(r"\s+", " ", html.unescape(s)).strip()
+
+
+def matches_keywords(post, default_keywords):
+    words = [k.strip().lower() for k in str(post.get("feed_keywords") or default_keywords).split(",")]
+    words = [w for w in words if w]
+    text = f"{post.get('title', '')} {post.get('text', '')}".lower()
+    return any(w in text for w in words)
+
+
+def dedupe_key(post):
+    return post.get("link") or post.get("guid") or post.get("title")
+
+
+def load_seen():
+    try:
+        return list(json.loads(SEEN_FILE.read_text()))
+    except (FileNotFoundError, ValueError):
+        return []
+
+
+def save_seen(seen):
+    SEEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    SEEN_FILE.write_text(json.dumps(seen[-MAX_SEEN:], indent=0))
+
+
+# ---------- feeds ----------
+def fetch_feed(feed):
+    r = requests.get(feed["rss_url"], headers={"User-Agent": UA}, timeout=30)
+    if r.status_code >= 400:
+        raise RuntimeError(f"status code {r.status_code}")
+    parsed = feedparser.parse(r.content)
+    if parsed.bozo and not parsed.entries:
+        raise RuntimeError(f"not a valid feed: {parsed.bozo_exception}")
+    posts = []
+    for e in parsed.entries:
+        body = e.get("summary") or (e.get("content") or [{}])[0].get("value", "")
+        posts.append({
+            "title": strip_html(e.get("title", "")),
+            "link": e.get("link", ""),
+            "guid": e.get("id", ""),
+            "text": strip_html(body)[:1500],
+            "feed_keywords": feed["feed_keywords"],
+        })
+    return posts
+
+
+def fetch_all(feeds, wait):
+    posts, failed = [], []
+    for feed in feeds:
+        for attempt in (1, 2):
+            try:
+                got = fetch_feed(feed)
+                posts += got
+                print(f"  feed ok ({len(got)} posts): {feed['rss_url'][:80]}")
+                break
+            except Exception as ex:  # noqa: BLE001
+                print(f"  feed problem ({ex}): {feed['rss_url'][:80]}")
+                if attempt == 1:
+                    time.sleep(wait)
+                else:
+                    failed.append({"rss_url": feed["rss_url"], "error": str(ex)})
+    return posts, failed
+
+
+# ---------- AI ----------
+def build_prompt(business, post):
+    return (
+        f"Business that will reply to this post:\n{business}\n\n"
+        f"Post title:\n{post['title']}\n\nPost text:\n{post['text']}\n\n"
+        "Give me JSON with three fields:\n"
+        "- score: integer 1-10. How likely is the author to pay for what my business offers? "
+        "1 = no intent, 10 = actively trying to hire or buy right now.\n"
+        "- pain_point: one sentence on the problem the author has.\n"
+        "- suggested_reply: 2-4 friendly sentences that give real help first. "
+        "No hype, no hard sell. Mention my business only if it fits naturally."
+    )
+
+
+def call_gemini(model, prompt, api_key):
+    model = model.removeprefix("models/")
+    r = requests.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+        json={
+            "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseSchema": SCHEMA,
+                "temperature": 0.3,
+            },
+        },
+        timeout=60,
+    )
+    if r.status_code != 200:
+        raise RuntimeError(f"{model}: HTTP {r.status_code} {r.text[:150]}")
+    text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+    obj = json.loads(text)
+    obj["score"] = max(1, min(10, int(obj["score"])))
+    obj["pain_point"] = str(obj["pain_point"]).strip()
+    obj["suggested_reply"] = str(obj["suggested_reply"]).strip()
+    return obj
+
+
+def score_post(post, cfg, api_key, gemini=call_gemini):
+    """Primary model, then fallback; if both fail wait and do one more round."""
+    ai, err = cfg["ai"], "unknown error"
+    prompt = build_prompt(cfg["business_description"], post)
+    for rnd in (1, 2):
+        for model in (ai["primary_model"], ai["fallback_model"]):
+            try:
+                return gemini(model, prompt, api_key), None
+            except Exception as ex:  # noqa: BLE001
+                err = str(ex)
+        if rnd == 1:
+            time.sleep(cfg["ai_retry_wait_seconds"])
+    return None, err
+
+
+def score_all(posts, cfg, api_key, gemini=call_gemini):
+    """Score in small groups. Stop early if the AI keeps failing (quota/key problem).
+    Returns (results, skipped) - skipped posts were never tried and can be retried next run."""
+    size = max(1, int(cfg["ai"]["batch_size"]))
+    delay = cfg["ai"]["batch_delay_seconds"]
+    results, bad_groups = [], 0
+    for i in range(0, len(posts), size):
+        chunk = posts[i:i + size]
+        print(f"  AI: scoring posts {i + 1}-{i + len(chunk)} of {len(posts)}")
+        with ThreadPoolExecutor(max_workers=size) as pool:
+            outs = list(pool.map(lambda p: score_post(p, cfg, api_key, gemini), chunk))
+        results += [(p, res, err) for p, (res, err) in zip(chunk, outs)]
+        bad_groups = bad_groups + 1 if all(res is None for res, _ in outs) else 0
+        if bad_groups >= 2:
+            print(f"  AI keeps failing ({outs[0][1][:120]}). Stopping early; the rest waits for the next run.")
+            return results, posts[i + size:]
+        if i + size < len(posts):
+            time.sleep(delay)
+    return results, []
+
+
+# ---------- outputs ----------
+def telegram(token, chat_id, text, parse_mode=None):
+    data = {"chat_id": chat_id, "text": text[:4000], "disable_web_page_preview": True}
+    if parse_mode:
+        data["parse_mode"] = parse_mode
+    r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage", data=data, timeout=30)
+    return r.status_code == 200, r.text
+
+
+def md_escape(s):  # Telegram legacy Markdown special chars
+    return re.sub(r"([_*`\[])", r"\\\1", str(s or ""))
+
+
+def send_lead(token, chat_id, post, res):
+    md = (
+        f"🎯 *New Lead — Score {res['score']}/10*\n\n"
+        f"*Post:* {md_escape(post['title'])}\n\n"
+        f"*Pain point:* {md_escape(res['pain_point'])}\n\n"
+        f"🔗 [Open post]({post['link']})\n\n"
+        f"*Suggested reply:*\n{md_escape(res['suggested_reply'])}"
+    )
+    ok, _ = telegram(token, chat_id, md, "Markdown")
+    if ok:
+        return True
+    plain = (
+        f"🎯 <b>New Lead — Score {res['score']}/10</b>\n\n"
+        f"<b>Post:</b> {esc(post['title'])}\n\n<b>Pain point:</b> {esc(res['pain_point'])}\n\n"
+        f"<b>Link:</b> {esc(post['link'])}\n\n<b>Suggested reply:</b>\n{esc(res['suggested_reply'])}"
+    )
+    return telegram(token, chat_id, plain, "HTML")[0]
+
+
+def feed_error_text(failed):
+    lines = "\n".join(f"- {esc(f['rss_url'])} : {esc(f['error'][:120])}" for f in failed)
+    return (f"⚠️ Niche Radar: {len(failed)} feed(s) failed to load after a retry\n\n{lines}\n\n"
+            "Check the URLs. The site may also be rate-limiting GitHub's servers. "
+            "Feeds that loaded were still processed.")
+
+
+def ai_error_text(failed):
+    lines = "\n".join(f"- {esc(p['title'][:90])}\n  {esc(p['link'])}" for p, _ in failed[:15])
+    more = f"\n...and {len(failed) - 15} more." if len(failed) > 15 else ""
+    return (f"⚠️ Niche Radar: {len(failed)} post(s) could not be scored because the AI models failed. "
+            f"Open them yourself so no lead is lost:\n\n{lines}{more}\n\n"
+            f"Last error: {esc(failed[0][1][:200])}\n\nCheck your Gemini key, quota and model names.")
+
+
+def email_lead(post, res):
+    host = os.getenv("SMTP_HOST")
+    if not (host and os.getenv("EMAIL_TO")):
+        return
+    msg = EmailMessage()
+    msg["From"] = os.getenv("EMAIL_FROM") or os.getenv("SMTP_USER")
+    msg["To"] = os.getenv("EMAIL_TO")
+    msg["Subject"] = f"New lead ({res['score']}/10): {post['title']}"
+    msg.set_content(
+        f"Score: {res['score']}/10\n\nPost: {post['title']}\nLink: {post['link']}\n\n"
+        f"Pain point: {res['pain_point']}\n\nSuggested reply:\n{res['suggested_reply']}")
+    with smtplib.SMTP(host, int(os.getenv("SMTP_PORT", "587")), timeout=30) as s:
+        s.starttls()
+        s.login(os.getenv("SMTP_USER"), os.getenv("SMTP_PASSWORD"))
+        s.send_message(msg)
+
+
+def sheet_lead(post, res):
+    sheet_id, creds = os.getenv("GOOGLE_SHEET_ID"), os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
+    if not (sheet_id and creds):
+        return
+    import gspread
+    gc = gspread.service_account_from_dict(json.loads(creds))
+    ws = gc.open_by_key(sheet_id).sheet1
+    ws.append_row([datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"), res["score"],
+                   post["title"], post["link"], res["pain_point"], res["suggested_reply"]])
+
+
+# ---------- main run ----------
+def run(cfg, dry_run=False, gemini=call_gemini):
+    token, chat = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not dry_run and not (token and chat and api_key):
+        sys.exit("Missing secrets: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, GEMINI_API_KEY")
+
+    feeds = parse_feed_lines(cfg["rss_urls"])
+    posts, failed_feeds = fetch_all(feeds, cfg["feed_retry_wait_seconds"])
+    print(f"Fetched {len(posts)} posts from {len(feeds) - len(failed_feeds)}/{len(feeds)} feeds")
+    if failed_feeds and not dry_run:
+        telegram(token, chat, feed_error_text(failed_feeds), "HTML")
+
+    seen = load_seen()
+    seen_set = set(seen)
+    fresh, cap = [], int(cfg.get("max_posts_per_run", 10))
+    for p in posts:  # keyword filter first, so only matching posts are remembered
+        key = dedupe_key(p)
+        if not key or key in seen_set or not matches_keywords(p, cfg["keywords"]):
+            continue
+        if len(fresh) >= cap:  # leave the rest for the next run
+            continue
+        seen_set.add(key)
+        seen.append(key)
+        fresh.append(p)
+    print(f"{len(fresh)} new posts to score (max {cap} per run; the rest wait for the next run)")
+
+    scored, skipped = [], []
+    try:
+        if fresh:
+            scored, skipped = score_all(fresh, cfg, api_key, gemini)
+    finally:
+        skipped_keys = {dedupe_key(p) for p in skipped}
+        seen = [k for k in seen if k not in skipped_keys]
+        if not dry_run:
+            save_seen(seen)
+
+    failed_ai = [(p, err) for p, res, err in scored if res is None]
+    sent = 0
+    for p, res, err in scored:
+        if res is None:
+            continue
+        print(f"  score {res['score']}: {p['title'][:70]}")
+        if res["score"] < cfg["min_score"]:
+            continue
+        if dry_run:
+            print(f"    LEAD -> {p['link']}\n    {res['suggested_reply']}")
+            continue
+        send_lead(token, chat, p, res)
+        sent += 1
+        for extra in (email_lead, sheet_lead):  # optional outputs never block alerts
+            try:
+                extra(p, res)
+            except Exception as ex:  # noqa: BLE001
+                print(f"  optional output failed: {ex}")
+    if failed_ai and not dry_run:
+        telegram(token, chat, ai_error_text(failed_ai), "HTML")
+    print(f"Done. {sent} lead(s) sent, {len(failed_ai)} AI failure(s).")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true", help="print leads, send nothing, remember nothing")
+    ap.add_argument("--clear-seen", action="store_true", help="forget all seen posts first")
+    ap.add_argument("--config", default=None)
+    a = ap.parse_args()
+    if a.clear_seen:
+        save_seen([])
+    run(load_config(a.config), dry_run=a.dry_run)

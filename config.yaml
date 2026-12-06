@@ -1,0 +1,32 @@
+# Niche Radar - settings (no secrets here; secrets go in GitHub Secrets)
+
+# One feed per line. Optional: add "| word1,word2" to use special keywords for that feed.
+rss_urls:
+  - https://hnrss.org/ask
+  - https://stackoverflow.com/feeds/tag?tagnames=web-scraping&sort=newest | scraper,scraping,extract,automate
+  - https://dev.to/feed/tag/help | looking for,recommend,need help,anyone know
+  - https://community.n8n.io/latest.rss?order=created | hire,freelancer,looking for,need help,consultant
+  - https://mastodon.social/tags/webdev.rss
+
+# Default trigger words. A post must contain at least one (any case) to reach the AI.
+keywords: looking for,recommend,alternative to,need help,anyone know,hire,struggling with,how do i
+
+# Only leads with this score (1-10) or higher are sent to you.
+min_score: 7
+
+# Most new posts sent to the AI in one run. The rest are picked up on the next run.
+max_posts_per_run: 10
+
+# What you sell. The AI uses this to judge fit and write the reply.
+business_description: >
+  I build custom websites, web apps and workflow tools that save small
+  businesses and solo founders time and money.
+
+ai:
+  primary_model: gemini-3.6-flash        # change if Google retires it
+  fallback_model: gemini-3.5-flash-lite
+  batch_size: 2                          # posts sent to the AI at the same time
+  batch_delay_seconds: 10                # pause between groups
+
+feed_retry_wait_seconds: 10
+ai_retry_wait_seconds: 30
