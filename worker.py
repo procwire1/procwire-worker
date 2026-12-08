@@ -1,5 +1,7 @@
 """Multi-user worker: reads every user's Radar settings from Supabase and runs them."""
+import datetime as dt
 import os
+import re
 import sys
 import time
 
@@ -14,6 +16,10 @@ if not KEY.startswith("sb_"):  # old-style JWT service_role key also needs the A
     H["Authorization"] = f"Bearer {KEY}"
 
 
+SLACK_MIN = 10        # a scheduled run may start a few minutes late, so a user counts as "due" this much early
+MANUAL_GAP_SECONDS = 120  # a manual run never overlaps a run that started less than this ago
+
+
 def sb(method, path, headers=None, **kw):
     r = requests.request(method, f"{URL}/{path}", headers={**H, **(headers or {})}, timeout=30, **kw)
     r.raise_for_status()
@@ -21,7 +27,7 @@ def sb(method, path, headers=None, **kw):
 
 
 def load_users(db):
-    ua = db("GET", "user_automations?automation_id=eq.radar&enabled=eq.true&select=user_id,config") or []
+    ua = db("GET", "user_automations?automation_id=eq.radar&enabled=eq.true&select=user_id,config,interval_hours") or []
     if not ua:
         return []
     ids = ",".join(u["user_id"] for u in ua)
@@ -29,10 +35,48 @@ def load_users(db):
     return [{**u, **sec.get(u["user_id"], {})} for u in ua]
 
 
+def iso(t):
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def claim(db, uid, cutoff, now):
+    """Take the right to run this user. Atomic in the database, so two runs can never both win."""
+    db("POST", "automation_runs", headers={"Prefer": "resolution=ignore-duplicates,return=minimal"},
+       json=[{"user_id": uid, "automation_id": "radar"}])
+    got = db("PATCH", f"automation_runs?user_id=eq.{uid}&automation_id=eq.radar"
+                      f"&or=(last_run_at.is.null,last_run_at.lte.{iso(cutoff)})",
+             headers={"Prefer": "return=representation"},
+             json={"last_run_at": iso(now), "last_finished_at": None, "last_summary": None})
+    return bool(got)
+
+
 def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.send_lead,
-        notify=radar.telegram, admin_chat=None):
+        notify=radar.telegram, admin_chat=None, only_user=None, now=None):
+    """only_user: run just that user right now (manual "Run now"). Otherwise run every user who is due."""
+    now = now or dt.datetime.now(dt.timezone.utc)
     users = [u for u in load_users(db) if u.get("telegram_chat_id")]
-    print(f"{len(users)} active user(s)")
+    if only_user:
+        users = [u for u in users if u["user_id"] == only_user]
+    due, errors = [], []
+    for u in users:
+        hours = u.get("interval_hours") or 3
+        cutoff = (now - dt.timedelta(seconds=MANUAL_GAP_SECONDS) if only_user
+                  else now - dt.timedelta(hours=hours) + dt.timedelta(minutes=SLACK_MIN))
+        try:
+            if claim(db, u["user_id"], cutoff, now):
+                due.append(u)
+        except Exception as ex:  # noqa: BLE001
+            errors.append(f"{u['user_id'][:8]}: {ex}")
+            print(f"  user {u['user_id'][:8]} schedule check failed: {ex}")
+    users = due
+    print(f"{len(users)} user(s) to run now")
+
+    def finish(uid, summary):
+        try:
+            db("PATCH", f"automation_runs?user_id=eq.{uid}&automation_id=eq.radar",
+               json={"last_finished_at": iso(dt.datetime.now(dt.timezone.utc)), "last_summary": summary[:200]})
+        except Exception as ex:  # noqa: BLE001
+            print(f"  user {uid[:8]} could not save run summary: {ex}")
     # fetch every distinct feed once, even if many users watch it
     feeds, failed = {}, {}
     for u in users:
@@ -69,6 +113,7 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
                         seen.add(k)
                         fresh.append(p)
             if not fresh:
+                finish(uid, "No new posts")
                 continue
             scored, skipped = radar.score_all(fresh, cfg, u.get("gemini_key") or shared_key, gemini)
             skip = {radar.dedupe_key(p) for p in skipped}
@@ -87,12 +132,19 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
             if bad:
                 notify(token, chat, radar.ai_error_text(bad), "HTML")
             print(f"  user {uid[:8]}: {len(fresh)} scored, {len(rows)} lead(s)")
+            finish(uid, f"{len(fresh)} new post(s) checked, {len(rows)} lead(s)")
         except Exception as ex:  # noqa: BLE001  one user's problem never stops the others
             print(f"  user {uid[:8]} failed: {ex}")
+            finish(uid, f"Failed: {ex}")
+    if errors:  # make the GitHub run turn red so it is noticed (usually: migration 003 not applied yet)
+        raise RuntimeError("could not check the schedule for: " + "; ".join(errors))
 
 
 if __name__ == "__main__":
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     if not (URL.startswith("http") and KEY and token):
         sys.exit("Missing SUPABASE_URL, SUPABASE_SERVICE_KEY or TELEGRAM_BOT_TOKEN")
-    run(radar.load_config(), token, os.getenv("GEMINI_API_KEY"), admin_chat=os.getenv("ADMIN_CHAT_ID"))
+    only = (os.getenv("ONLY_USER_ID") or "").strip().lower() or None  # set by the "Run now" button
+    if only and not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", only):
+        sys.exit("ONLY_USER_ID is not a valid user id")
+    run(radar.load_config(), token, os.getenv("GEMINI_API_KEY"), admin_chat=os.getenv("ADMIN_CHAT_ID"), only_user=only)
