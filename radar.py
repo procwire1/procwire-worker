@@ -195,7 +195,7 @@ def score_post(post, cfg, api_key, gemini=call_gemini):
     return None, err
 
 
-def score_all(posts, cfg, api_key, gemini=call_gemini):
+def score_all(posts, cfg, api_key, gemini=call_gemini, log=None):
     """Score in small groups. Stop early if the AI keeps failing (quota/key problem).
     Returns (results, skipped) - skipped posts were never tried and can be retried next run."""
     size = max(1, int(cfg["ai"]["batch_size"]))
@@ -204,15 +204,21 @@ def score_all(posts, cfg, api_key, gemini=call_gemini):
     for i in range(0, len(posts), size):
         chunk = posts[i:i + size]
         print(f"  AI: scoring posts {i + 1}-{i + len(chunk)} of {len(posts)}")
+        if log:
+            log("info", f"AI is scoring post(s) {i + 1}-{i + len(chunk)} of {len(posts)}...")
         with ThreadPoolExecutor(max_workers=size) as pool:
             outs = list(pool.map(lambda p: score_post(p, cfg, api_key, gemini), chunk))
         for p, (res, err) in zip(chunk, outs):
             if res is None:
                 print(f"    AI failed: {p['title'][:50]} -> {err[:200]}")
+                if log:
+                    log("warn", f"The AI could not score \"{p['title'][:60]}\": {err[:120]}")
         results += [(p, res, err) for p, (res, err) in zip(chunk, outs)]
         bad_groups = bad_groups + 1 if all(res is None for res, _ in outs) else 0
         if bad_groups >= 2:
             print(f"  AI keeps failing ({outs[0][1][:120]}). Stopping early; the rest waits for the next run.")
+            if log:
+                log("warn", "The AI keeps failing, so the remaining posts wait for the next run.")
             return results, posts[i + size:]
         if i + size < len(posts):
             time.sleep(delay)

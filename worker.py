@@ -1,9 +1,11 @@
 """Multi-user worker: reads every user's Radar settings from Supabase and runs them."""
 import datetime as dt
 import os
+import json
 import re
 import sys
 import time
+import uuid
 
 import requests
 
@@ -14,6 +16,49 @@ KEY = os.getenv("SUPABASE_SERVICE_KEY", "")
 H = {"apikey": KEY, "Content-Type": "application/json"}
 if not KEY.startswith("sb_"):  # old-style JWT service_role key also needs the Authorization header
     H["Authorization"] = f"Bearer {KEY}"
+
+
+SECRET_PATTERNS = re.compile(r"AIza[0-9A-Za-z_-]{20,}|sb_(?:secret|publishable)_[A-Za-z0-9_-]+|\b\d{8,10}:[A-Za-z0-9_-]{30,}"
+                             r"|eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|github_pat_\w+|ghp_\w+|Bearer\s+\S+")
+
+
+def redact(text):
+    return SECRET_PATTERNS.sub("[hidden]", str(text))
+
+
+def clean(o):
+    """Hide secrets in every text value (nested lists/dicts too)."""
+    if isinstance(o, str):
+        return redact(o)
+    if isinstance(o, list):
+        return [clean(x) for x in o]
+    if isinstance(o, dict):
+        return {k: clean(v) for k, v in o.items()}
+    return o
+
+
+def pack(items, shorten, limit=30):
+    """Compact, expandable list of posts for the Logs page: title, link, feed and a short note."""
+    out = [{"t": (i.get("title") or "(no title)")[:90], "u": i.get("link") or "", "f": shorten(i.get("feed") or ""),
+            "n": (i.get("note") or "")[:140]} for i in items[:limit]]
+    return {"items": out, "more": max(0, len(items) - limit)}
+
+
+class UserLog:
+    """Friendly progress lines for one user's run, saved in run_logs so the dashboard Logs page can show them live.
+    verbose=True lines only show in the page's Detailed mode; detail is an expandable list of posts.
+    Never printed to the GitHub log (keeps a public repo quiet), never contains secrets, never breaks a run."""
+
+    def __init__(self, db, uid, kind):
+        self.db, self.uid, self.kind, self.run_id = db, uid, kind, str(uuid.uuid4())
+
+    def __call__(self, level, msg, detail=None, verbose=False):
+        try:
+            self.db("POST", "run_logs", headers={"Prefer": "return=minimal"},
+                    json=[{"user_id": self.uid, "run_id": self.run_id, "kind": self.kind, "level": level,
+                           "message": redact(msg)[:400], "detail": clean(detail) if detail else None, "detail_only": verbose}])
+        except Exception:  # noqa: BLE001
+            pass
 
 
 SLACK_MIN = 10        # a scheduled run may start a few minutes late, so a user counts as "due" this much early
@@ -70,6 +115,10 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
             print(f"  user {u['user_id'][:8]} schedule check failed: {ex}")
     users = due
     print(f"{len(users)} user(s) to run now")
+    kind = "manual" if only_user else "scheduled"
+    logs = {u["user_id"]: UserLog(db, u["user_id"], kind) for u in users}
+    for u in users:
+        logs[u["user_id"]]("info", "Run started (you asked for it)." if only_user else "Run started (scheduled).")
 
     def finish(uid, summary):
         try:
@@ -78,64 +127,117 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
         except Exception as ex:  # noqa: BLE001
             print(f"  user {uid[:8]} could not save run summary: {ex}")
     # fetch every distinct feed once, even if many users watch it
-    feeds, failed = {}, {}
+    feeds, failed, watchers = {}, {}, {}
     for u in users:
         for f in radar.parse_feed_lines(u["config"].get("rss_urls", [])):
             feeds.setdefault(f["rss_url"], None)
+            watchers.setdefault(f["rss_url"], []).append(logs[u["user_id"]])
+    short = lambda url: re.sub(r"^https?://(www\.)?", "", url)[:70]  # noqa: E731
     for url in feeds:
         for attempt in (1, 2):
             try:
                 feeds[url] = radar.fetch_feed({"rss_url": url, "feed_keywords": ""})
                 print(f"  feed ok ({len(feeds[url])}): {url[:80]}")
+                for w in watchers[url]:
+                    w("ok", f"Read feed {short(url)}: {len(feeds[url])} posts.", None, True)
                 break
             except Exception as ex:  # noqa: BLE001
                 if attempt == 1:
+                    for w in watchers[url]:
+                        w("warn", f"Could not read feed {short(url)} ({str(ex)[:120]}). Trying once more.")
                     time.sleep(base["feed_retry_wait_seconds"])
                 else:
                     failed[url] = str(ex)
                     print(f"  feed failed ({ex}): {url[:80]}")
+                    for w in watchers[url]:
+                        w("error", f"Could not read feed {short(url)}: {str(ex)[:120]}")
     if failed and admin_chat:
         notify(token, admin_chat, radar.feed_error_text([{"rss_url": k, "error": v} for k, v in failed.items()]), "HTML")
 
     cap = int(base.get("max_posts_per_run", 10))
     for u in users:
         uid, c, chat = u["user_id"], u["config"], u["telegram_chat_id"]
+        L = logs[uid]
         try:
             cfg = {**base, "ai": dict(base["ai"]), "business_description": c.get("business_description", ""),
                    "keywords": c.get("keywords") or base.get("keywords", ""), "min_score": c.get("min_score", 7)}
             seen = {r["key"] for r in db("GET", f"seen?user_id=eq.{uid}&select=key&order=created_at.desc&limit=5000") or []}
-            fresh = []
+            fresh, skipped_seen, skipped_kw, deferred, read, matched = [], [], [], [], 0, 0
             for line in radar.parse_feed_lines(c.get("rss_urls", [])):
                 for p in feeds.get(line["rss_url"]) or []:
-                    p = {**p, "feed_keywords": line["feed_keywords"]}
+                    p = {**p, "feed_keywords": line["feed_keywords"], "feed": line["rss_url"]}
+                    read += 1
                     k = radar.dedupe_key(p)
-                    if k and k not in seen and radar.matches_keywords(p, cfg["keywords"]) and len(fresh) < cap:
-                        seen.add(k)
-                        fresh.append(p)
+                    if not k:
+                        continue
+                    if k in seen:
+                        skipped_seen.append(p)
+                    elif not radar.matches_keywords(p, cfg["keywords"]):
+                        skipped_kw.append(p)
+                    else:
+                        matched += 1
+                        if len(fresh) < cap:
+                            seen.add(k)
+                            fresh.append(p)
+                        else:
+                            deferred.append(p)
+            if skipped_seen:
+                L("info", f"{len(skipped_seen)} post(s) skipped: already seen in an earlier run.", pack(skipped_seen, short), True)
+            if skipped_kw:
+                L("info", f"{len(skipped_kw)} post(s) skipped: none of your keywords matched ({cfg['keywords'][:80]}).",
+                  pack(skipped_kw, short), True)
+            if deferred:
+                L("info", f"{len(deferred)} matching post(s) left for the next run (limit {cap} per run).", pack(deferred, short), True)
+            summary = f"{read} post(s) read, {len(skipped_seen)} already seen, {len(skipped_kw)} no keyword match"
             if not fresh:
+                L("ok", f"Finished: {summary}. Nothing new to check.")
                 finish(uid, "No new posts")
                 continue
-            scored, skipped = radar.score_all(fresh, cfg, u.get("gemini_key") or shared_key, gemini)
+            L("info", f"{matched} new post(s) match your keywords." + (f" Checking the first {cap} now." if matched > cap else ""))
+            scored, skipped = radar.score_all(fresh, cfg, u.get("gemini_key") or shared_key, gemini,
+                                              log=lambda lv, m: L(lv, m, None, lv == "info"))
             skip = {radar.dedupe_key(p) for p in skipped}
             ignore = {"Prefer": "resolution=ignore-duplicates,return=minimal"}
             db("POST", "seen", headers=ignore, json=[{"user_id": uid, "key": radar.dedupe_key(p)} for p in fresh
                                                       if radar.dedupe_key(p) not in skip])
-            rows = []
+            if skipped:
+                L("warn", f"{len(skipped)} post(s) will be tried again next run.")
+            rows, below = [], []
             for p, res, err in scored:
-                if res and res["score"] >= cfg["min_score"]:
-                    send(token, chat, p, res)
-                    rows.append({"user_id": uid, "automation_id": "radar", "title": p["title"], "link": p["link"],
-                                 "score": res["score"], "pain_point": res["pain_point"], "reply": res["suggested_reply"]})
+                if res is None:
+                    continue
+                if res["score"] < cfg["min_score"]:
+                    below.append({**p, "note": f"Score {res['score']}/10. {res['pain_point']}"})
+                    continue
+                sent_ok = send(token, chat, p, res)
+                if sent_ok is False:
+                    L("error", f"Telegram did not accept the message for: {p['title'][:90]}")
+                else:
+                    L("ok", f"Score {res['score']}/10, sent to Telegram: {p['title'][:90]}")
+                rows.append({"user_id": uid, "automation_id": "radar", "title": p["title"], "link": p["link"],
+                             "source_feed": p.get("feed"), "score": res["score"], "pain_point": res["pain_point"],
+                             "reply": res["suggested_reply"]})
+            if below:
+                L("info", f"{len(below)} post(s) scored below your minimum ({cfg['min_score']}), so they were not sent.",
+                  pack(below, short), True)
             if rows:
                 db("POST", "leads?on_conflict=user_id,link", headers=ignore, json=rows)
             bad = [(p, err) for p, res, err in scored if res is None]
             if bad:
                 notify(token, chat, radar.ai_error_text(bad), "HTML")
             print(f"  user {uid[:8]}: {len(fresh)} scored, {len(rows)} lead(s)")
+            L("ok", f"Finished: {summary}, {len(fresh)} checked by AI, {len(rows)} sent as lead(s)."
+                    + (f" {len(deferred)} left for the next run." if deferred else ""))
             finish(uid, f"{len(fresh)} new post(s) checked, {len(rows)} lead(s)")
         except Exception as ex:  # noqa: BLE001  one user's problem never stops the others
             print(f"  user {uid[:8]} failed: {ex}")
+            L("error", f"Run failed: {ex}")
             finish(uid, f"Failed: {ex}")
+    try:  # logs are kept for log_retention_days (default 7), then removed here
+        days = int(base.get("log_retention_days", 7))
+        db("DELETE", f"run_logs?created_at=lt.{iso(now - dt.timedelta(days=days))}")
+    except Exception as ex:  # noqa: BLE001
+        print(f"  could not clean old logs: {ex}")
     if errors:  # make the GitHub run turn red so it is noticed (usually: migration 003 not applied yet)
         raise RuntimeError("could not check the schedule for: " + "; ".join(errors))
 

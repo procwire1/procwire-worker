@@ -30,3 +30,6 @@ ai:
 
 feed_retry_wait_seconds: 10
 ai_retry_wait_seconds: 30
+
+# How many days the Logs page keeps its lines. The worker deletes older ones after each run.
+log_retention_days: 7
