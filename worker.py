@@ -19,7 +19,9 @@ if not KEY.startswith("sb_"):  # old-style JWT service_role key also needs the A
 
 
 SECRET_PATTERNS = re.compile(r"AIza[0-9A-Za-z_-]{20,}|sb_(?:secret|publishable)_[A-Za-z0-9_-]+|\b\d{8,10}:[A-Za-z0-9_-]{30,}"
-                             r"|eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|github_pat_\w+|ghp_\w+|Bearer\s+\S+")
+                             r"|eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|github_pat_\w+|ghp_\w+|Bearer\s+\S+"
+                             r"|sk-[A-Za-z0-9_-]{16,}"
+                             r"|https://(?:discord(?:app)?\.com/api/webhooks|hooks\.slack\.com/services)/[^\s\"'<>)]+")
 
 
 def redact(text):
@@ -61,6 +63,23 @@ class UserLog:
             pass
 
 
+KEY_COL = {"gemini": "gemini_key", "openai": "openai_key", "anthropic": "anthropic_key"}
+DEST_COL = {"telegram": "telegram_chat_id", "discord": "discord_webhook", "slack": "slack_webhook"}
+CHANNEL_NAME = {"telegram": "Telegram", "discord": "Discord", "slack": "Slack"}
+
+
+def channel_of(u):
+    """Where this user's alerts go (set in the dashboard, default Telegram)."""
+    c = (u.get("config") or {}).get("alert_channel")
+    return c if c in DEST_COL else "telegram"
+
+
+def provider_of(u):
+    """Which AI this user's radar uses (set in the dashboard, default Gemini)."""
+    p = (u.get("config") or {}).get("ai_provider")
+    return p if p in KEY_COL else "gemini"
+
+
 SLACK_MIN = 10        # a scheduled run may start a few minutes late, so a user counts as "due" this much early
 MANUAL_GAP_SECONDS = 120  # a manual run never overlaps a run that started less than this ago
 
@@ -99,7 +118,7 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
         notify=radar.telegram, admin_chat=None, only_user=None, now=None):
     """only_user: run just that user right now (manual "Run now"). Otherwise run every user who is due."""
     now = now or dt.datetime.now(dt.timezone.utc)
-    users = [u for u in load_users(db) if u.get("telegram_chat_id")]
+    users = [u for u in load_users(db) if u.get(DEST_COL[channel_of(u)])]  # needs somewhere to send alerts
     if only_user:
         users = [u for u in users if u["user_id"] == only_user]
     due, errors = [], []
@@ -156,10 +175,23 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
 
     cap = int(base.get("max_posts_per_run", 10))
     for u in users:
-        uid, c, chat = u["user_id"], u["config"], u["telegram_chat_id"]
+        uid, c = u["user_id"], u["config"]
+        chan, prov = channel_of(u), provider_of(u)
+        dest, where = u[DEST_COL[chan]], CHANNEL_NAME[chan]
         L = logs[uid]
+
+        def deliver(p, res, chan=chan, dest=dest):
+            if chan == "telegram":
+                return send(token, dest, p, res)
+            return radar.send_webhook(chan, dest, p, res)
+
+        def tell(text, chan=chan, dest=dest):  # warnings written for Telegram HTML; plain text for Discord / Slack
+            if chan == "telegram":
+                return notify(token, dest, text, "HTML")
+            return radar.webhook_text(chan, dest, radar.html_to_text(text))
         try:
-            cfg = {**base, "ai": dict(base["ai"]), "business_description": c.get("business_description", ""),
+            cfg = {**base, "ai": {**base["ai"], **(base.get("ai_models", {}).get(prov) or {} if prov != "gemini" else {})},
+                   "business_description": c.get("business_description", ""),
                    "keywords": c.get("keywords") or base.get("keywords", ""), "min_score": c.get("min_score", 7)}
             seen = {r["key"] for r in db("GET", f"seen?user_id=eq.{uid}&select=key&order=created_at.desc&limit=5000") or []}
             fresh, skipped_seen, skipped_kw, deferred, read, matched = [], [], [], [], 0, 0
@@ -194,7 +226,13 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
                 finish(uid, "No new posts")
                 continue
             L("info", f"{matched} new post(s) match your keywords." + (f" Checking the first {cap} now." if matched > cap else ""))
-            scored, skipped = radar.score_all(fresh, cfg, u.get("gemini_key") or shared_key, gemini,
+            key = u.get(KEY_COL[prov]) or (shared_key if prov == "gemini" else None)
+            if not key:
+                L("error", f"No {radar.AI_NAMES[prov]} API key is connected, so nothing was checked. "
+                           "Connect one in Settings > Integrations.")
+                finish(uid, f"Failed: no {radar.AI_NAMES[prov]} API key")
+                continue
+            scored, skipped = radar.score_all(fresh, cfg, key, gemini if prov == "gemini" else radar.AI_CALLS[prov],
                                               log=lambda lv, m: L(lv, m, None, lv == "info"))
             skip = {radar.dedupe_key(p) for p in skipped}
             ignore = {"Prefer": "resolution=ignore-duplicates,return=minimal"}
@@ -209,11 +247,11 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
                 if res["score"] < cfg["min_score"]:
                     below.append({**p, "note": f"Score {res['score']}/10. {res['pain_point']}"})
                     continue
-                sent_ok = send(token, chat, p, res)
+                sent_ok = deliver(p, res)
                 if sent_ok is False:
-                    L("error", f"Telegram did not accept the message for: {p['title'][:90]}")
+                    L("error", f"{where} did not accept the message for: {p['title'][:90]}")
                 else:
-                    L("ok", f"Score {res['score']}/10, sent to Telegram: {p['title'][:90]}")
+                    L("ok", f"Score {res['score']}/10, sent to {where}: {p['title'][:90]}")
                 rows.append({"user_id": uid, "automation_id": "radar", "title": p["title"], "link": p["link"],
                              "source_feed": p.get("feed"), "score": res["score"], "pain_point": res["pain_point"],
                              "reply": res["suggested_reply"]})
@@ -224,7 +262,7 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
                 db("POST", "leads?on_conflict=user_id,link", headers=ignore, json=rows)
             bad = [(p, err) for p, res, err in scored if res is None]
             if bad:
-                notify(token, chat, radar.ai_error_text(bad), "HTML")
+                tell(radar.ai_error_text(bad, radar.AI_NAMES[prov]))
             print(f"  user {uid[:8]}: {len(fresh)} scored, {len(rows)} lead(s)")
             L("ok", f"Finished: {summary}, {len(fresh)} checked by AI, {len(rows)} sent as lead(s)."
                     + (f" {len(deferred)} left for the next run." if deferred else ""))

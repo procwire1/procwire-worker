@@ -28,6 +28,15 @@ ai:
   batch_size: 2                          # posts sent to the AI at the same time
   batch_delay_seconds: 10                # pause between groups
 
+# Models used when a user connects OpenAI or Anthropic instead of Gemini (change here if a model is retired).
+ai_models:
+  openai:
+    primary_model: gpt-4o-mini
+    fallback_model: gpt-4.1-mini
+  anthropic:
+    primary_model: claude-haiku-5-5
+    fallback_model: claude-sonnet-5-5
+
 feed_retry_wait_seconds: 10
 ai_retry_wait_seconds: 30
 

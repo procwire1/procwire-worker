@@ -49,6 +49,9 @@ def load_config(path=None):
     ai = cfg.setdefault("ai", {})
     ai.setdefault("batch_size", 2)
     ai.setdefault("batch_delay_seconds", 10)
+    models = cfg.setdefault("ai_models", {})  # model names for the other AI providers (change here if a model is retired)
+    models.setdefault("openai", {"primary_model": "gpt-4o-mini", "fallback_model": "gpt-4.1-mini"})
+    models.setdefault("anthropic", {"primary_model": "claude-haiku-5-5", "fallback_model": "claude-sonnet-5-5"})
     if isinstance(cfg.get("keywords"), list):
         cfg["keywords"] = ",".join(cfg["keywords"])
     return cfg
@@ -154,6 +157,29 @@ def build_prompt(business, post):
     )
 
 
+def finish_result(obj):
+    """Same clean-up for every AI provider."""
+    obj["score"] = max(1, min(10, int(obj["score"])))
+    obj["pain_point"] = str(obj["pain_point"]).strip()
+    obj["suggested_reply"] = str(obj["suggested_reply"]).strip()
+    return obj
+
+
+def json_from_text(text):
+    """OpenAI / Anthropic may wrap the JSON in text or code fences. Take the first {...} block."""
+    text = (text or "").strip()
+    a, b = text.find("{"), text.rfind("}")
+    if a < 0 or b < a:
+        raise RuntimeError("the AI did not answer with JSON")
+    return json.loads(text[a:b + 1])
+
+
+JSON_ASK = (
+    "\n\nAnswer with ONLY a JSON object with exactly these keys: "
+    '"score" (integer 1-10), "pain_point" (string), "suggested_reply" (string). No other text.'
+)
+
+
 def call_gemini(model, prompt, api_key):
     model = model.removeprefix("models/")
     r = requests.post(
@@ -172,12 +198,46 @@ def call_gemini(model, prompt, api_key):
     )
     if r.status_code != 200:
         raise RuntimeError(f"{model}: HTTP {r.status_code} {r.text[:150]}")
-    text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-    obj = json.loads(text)
-    obj["score"] = max(1, min(10, int(obj["score"])))
-    obj["pain_point"] = str(obj["pain_point"]).strip()
-    obj["suggested_reply"] = str(obj["suggested_reply"]).strip()
-    return obj
+    return finish_result(json.loads(r.json()["candidates"][0]["content"]["parts"][0]["text"]))
+
+
+def call_openai(model, prompt, api_key):
+    r = requests.post(
+        "https://api.openai.com/v1/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        json={
+            "model": model,
+            "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt + JSON_ASK}],
+            "response_format": {"type": "json_object"},
+        },
+        timeout=60,
+    )
+    if r.status_code != 200:
+        raise RuntimeError(f"{model}: HTTP {r.status_code} {r.text[:150]}")
+    return finish_result(json_from_text(r.json()["choices"][0]["message"]["content"]))
+
+
+def call_anthropic(model, prompt, api_key):
+    r = requests.post(
+        "https://api.anthropic.com/v1/messages",
+        headers={"x-api-key": api_key, "anthropic-version": "2023-06-01", "Content-Type": "application/json"},
+        json={
+            "model": model,
+            "max_tokens": 800,
+            "temperature": 0.3,
+            "system": SYSTEM_PROMPT,
+            "messages": [{"role": "user", "content": prompt + JSON_ASK}],
+        },
+        timeout=60,
+    )
+    if r.status_code != 200:
+        raise RuntimeError(f"{model}: HTTP {r.status_code} {r.text[:150]}")
+    text = "".join(b.get("text", "") for b in r.json().get("content", []) if b.get("type") == "text")
+    return finish_result(json_from_text(text))
+
+
+AI_CALLS = {"gemini": call_gemini, "openai": call_openai, "anthropic": call_anthropic}
+AI_NAMES = {"gemini": "Gemini", "openai": "OpenAI", "anthropic": "Anthropic"}
 
 
 def score_post(post, cfg, api_key, gemini=call_gemini):
@@ -257,6 +317,37 @@ def send_lead(token, chat_id, post, res):
     return telegram(token, chat_id, plain, "HTML")[0]
 
 
+def lead_text(post, res):
+    return (
+        f"🎯 New Lead — Score {res['score']}/10\n\n"
+        f"Post: {post['title']}\n\n"
+        f"Pain point: {res['pain_point']}\n\n"
+        f"Link: {post['link']}\n\n"
+        f"Suggested reply:\n{res['suggested_reply']}"
+    )
+
+
+def html_to_text(t):
+    """The error messages are written for Telegram HTML; Discord and Slack get plain text."""
+    return html.unescape(re.sub(r"</?[a-z][^>]*>", "", str(t)))
+
+
+def webhook_text(channel, url, text):
+    """Post plain text to a Discord or Slack incoming webhook. Returns True/False, never raises."""
+    if channel == "discord":
+        body = {"content": text[:1900], "allowed_mentions": {"parse": []}}  # no @everyone pings from post titles
+    else:
+        body = {"text": text[:3500].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")}
+    try:
+        return requests.post(url, json=body, timeout=30).status_code in (200, 204)
+    except requests.RequestException:
+        return False
+
+
+def send_webhook(channel, url, post, res):
+    return webhook_text(channel, url, lead_text(post, res))
+
+
 def feed_error_text(failed):
     lines = "\n".join(f"- {esc(f['rss_url'])} : {esc(f['error'][:120])}" for f in failed)
     return (f"⚠️ Niche Radar: {len(failed)} feed(s) failed to load after a retry\n\n{lines}\n\n"
@@ -264,12 +355,12 @@ def feed_error_text(failed):
             "Feeds that loaded were still processed.")
 
 
-def ai_error_text(failed):
+def ai_error_text(failed, provider="Gemini"):
     lines = "\n".join(f"- {esc(p['title'][:90])}\n  {esc(p['link'])}" for p, _ in failed[:15])
     more = f"\n...and {len(failed) - 15} more." if len(failed) > 15 else ""
     return (f"⚠️ Niche Radar: {len(failed)} post(s) could not be scored because the AI models failed. "
             f"Open them yourself so no lead is lost:\n\n{lines}{more}\n\n"
-            f"Last error: {esc(failed[0][1][:200])}\n\nCheck your Gemini key, quota and model names.")
+            f"Last error: {esc(failed[0][1][:200])}\n\nCheck your {provider} key, quota and model names.")
 
 
 def email_lead(post, res):
