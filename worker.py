@@ -74,6 +74,20 @@ def channel_of(u):
     return c if c in DEST_COL else "telegram"
 
 
+def channels_of(u):
+    """All chosen alert places that are connected (falls back to the old single setting)."""
+    c = (u.get("config") or {}).get("alert_channels")
+    c = [x for x in c if x in DEST_COL] if isinstance(c, list) else []
+    return [x for x in (c or [channel_of(u)]) if u.get(DEST_COL[x])]
+
+
+def providers_of(u):
+    """AI models in order: the default first, then the backups."""
+    p = (u.get("config") or {}).get("ai_providers")
+    p = [x for x in p if x in KEY_COL] if isinstance(p, list) else []
+    return p or [provider_of(u)]
+
+
 def provider_of(u):
     """Which AI this user's radar uses (set in the dashboard, default Gemini)."""
     p = (u.get("config") or {}).get("ai_provider")
@@ -118,7 +132,7 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
         notify=radar.telegram, admin_chat=None, only_user=None, now=None):
     """only_user: run just that user right now (manual "Run now"). Otherwise run every user who is due."""
     now = now or dt.datetime.now(dt.timezone.utc)
-    users = [u for u in load_users(db) if u.get(DEST_COL[channel_of(u)])]  # needs somewhere to send alerts
+    users = [u for u in load_users(db) if channels_of(u)]  # needs somewhere to send alerts
     if only_user:
         users = [u for u in users if u["user_id"] == only_user]
     due, errors = [], []
@@ -176,21 +190,29 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
     cap = int(base.get("max_posts_per_run", 10))
     for u in users:
         uid, c = u["user_id"], u["config"]
-        chan, prov = channel_of(u), provider_of(u)
-        dest, where = u[DEST_COL[chan]], CHANNEL_NAME[chan]
+        chans = channels_of(u)
+        where = " and ".join(CHANNEL_NAME[x] for x in chans)
         L = logs[uid]
 
-        def deliver(p, res, chan=chan, dest=dest):
-            if chan == "telegram":
-                return send(token, dest, p, res)
-            return radar.send_webhook(chan, dest, p, res)
+        def deliver(p, res, u=u, chans=chans, L=L):  # sent if at least one place accepted it
+            ok = False
+            for chan in chans:
+                dest = u[DEST_COL[chan]]
+                if (send(token, dest, p, res) if chan == "telegram" else radar.send_webhook(chan, dest, p, res)) is False:
+                    L("warn", f"{CHANNEL_NAME[chan]} did not accept: {p['title'][:90]}")
+                else:
+                    ok = True
+            return ok
 
-        def tell(text, chan=chan, dest=dest):  # warnings written for Telegram HTML; plain text for Discord / Slack
-            if chan == "telegram":
-                return notify(token, dest, text, "HTML")
-            return radar.webhook_text(chan, dest, radar.html_to_text(text))
+        def tell(text, u=u, chans=chans):  # warnings written for Telegram HTML; plain text for Discord / Slack
+            for chan in chans:
+                dest = u[DEST_COL[chan]]
+                if chan == "telegram":
+                    notify(token, dest, text, "HTML")
+                else:
+                    radar.webhook_text(chan, dest, radar.html_to_text(text))
         try:
-            cfg = {**base, "ai": {**base["ai"], **(base.get("ai_models", {}).get(prov) or {} if prov != "gemini" else {})},
+            cfg = {**base,
                    "business_description": c.get("business_description", ""),
                    "keywords": c.get("keywords") or base.get("keywords", ""), "min_score": c.get("min_score", 7)}
             seen = {r["key"] for r in db("GET", f"seen?user_id=eq.{uid}&select=key&order=created_at.desc&limit=5000") or []}
@@ -226,14 +248,26 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
                 finish(uid, "No new posts")
                 continue
             L("info", f"{matched} new post(s) match your keywords." + (f" Checking the first {cap} now." if matched > cap else ""))
-            key = u.get(KEY_COL[prov]) or (shared_key if prov == "gemini" else None)
-            if not key:
-                L("error", f"No {radar.AI_NAMES[prov]} API key is connected, so nothing was checked. "
-                           "Connect one in Settings > Integrations.")
-                finish(uid, f"Failed: no {radar.AI_NAMES[prov]} API key")
+            chain = [(x, u.get(KEY_COL[x]) or (shared_key if x == "gemini" else None)) for x in providers_of(u)]
+            chain = [(x, k) for x, k in chain if k]
+            if not chain:
+                name = radar.AI_NAMES[providers_of(u)[0]]
+                L("error", f"No {name} API key is connected, so nothing was checked. Connect one in Settings > Integrations.")
+                finish(uid, f"Failed: no {name} API key")
                 continue
-            scored, skipped = radar.score_all(fresh, cfg, key, gemini if prov == "gemini" else radar.AI_CALLS[prov],
-                                              log=lambda lv, m: L(lv, m, None, lv == "info"))
+            scored, pending = [], fresh
+            for n, (prov, key) in enumerate(chain):
+                ai = {**base["ai"], **((base.get("ai_models", {}).get(prov) or {}) if prov != "gemini" else {})}
+                got, skipped = radar.score_all(pending, {**cfg, "ai": ai}, key, gemini if prov == "gemini" else radar.AI_CALLS[prov],
+                                               log=lambda lv, m: L(lv, m, None, lv == "info"))
+                scored += [x for x in got if x[1] is not None]
+                failed = [x for x in got if x[1] is None]
+                pending = [x[0] for x in failed] + list(skipped)
+                if not pending:
+                    break
+                if n + 1 < len(chain):
+                    L("warn", f"{radar.AI_NAMES[prov]} failed, trying {radar.AI_NAMES[chain[n + 1][0]]}.")
+            scored += failed
             skip = {radar.dedupe_key(p) for p in skipped}
             ignore = {"Prefer": "resolution=ignore-duplicates,return=minimal"}
             db("POST", "seen", headers=ignore, json=[{"user_id": uid, "key": radar.dedupe_key(p)} for p in fresh
