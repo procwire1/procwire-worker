@@ -332,6 +332,9 @@ def html_to_text(t):
     return html.unescape(re.sub(r"</?[a-z][^>]*>", "", str(t)))
 
 
+LAST_WEBHOOK_FAIL = {}  # webhook url -> (status code, reply text) of its latest failed send (kept in memory only)
+
+
 def webhook_text(channel, url, text):
     """Post plain text to a Discord or Slack incoming webhook. Returns True/False, never raises."""
     if channel == "discord":
@@ -339,9 +342,50 @@ def webhook_text(channel, url, text):
     else:
         body = {"text": text[:3500].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")}
     try:
-        return requests.post(url, json=body, timeout=30).status_code in (200, 204)
+        r = requests.post(url, json=body, timeout=30)
     except requests.RequestException:
+        LAST_WEBHOOK_FAIL[url] = (None, "")  # a network problem says nothing about the webhook itself
         return False
+    if r.status_code in (200, 204):
+        LAST_WEBHOOK_FAIL.pop(url, None)
+        return True
+    LAST_WEBHOOK_FAIL[url] = (r.status_code, r.text[:200])
+    return False
+
+
+# Slack replies that clearly mean "this webhook will never work again" (deleted webhook, uninstalled app, gone channel)
+SLACK_DEAD = {"no_service", "channel_is_archived", "channel_not_found", "invalid_token"}
+
+
+def webhook_is_dead(channel, url):
+    """True only when the latest failed send to this webhook clearly says it is gone. Timeouts and outages are never 'dead'."""
+    status, body = LAST_WEBHOOK_FAIL.get(url, (None, ""))
+    if channel == "slack":
+        return status in (403, 404, 410) and body.strip() in SLACK_DEAD
+    return channel == "discord" and status == 404
+
+
+def check_destination(channel, dest, token):
+    """Quiet health check of one alert place. Returns 'ok', 'dead' or 'unknown'.
+    'dead' only for a clear answer (blocked bot, deleted Discord webhook). Timeouts, 429, 5xx and anything odd = 'unknown'
+    (nobody is disconnected for a short outage). Slack has no quiet check, so it is only found out when a send fails."""
+    try:
+        if channel == "telegram":
+            # 'typing' shows nothing in the chat history; a blocked bot gets 403 instead
+            r = requests.post(f"https://api.telegram.org/bot{token}/sendChatAction",
+                              data={"chat_id": dest, "action": "typing"}, timeout=20)
+            if r.status_code == 200:
+                return "ok"
+            why = (r.json().get("description") or "").lower() if r.headers.get("content-type", "").startswith("application/json") else ""
+            if (r.status_code == 403 and ("blocked" in why or "deactivated" in why)) or (r.status_code == 400 and "chat not found" in why):
+                return "dead"
+            return "unknown"
+        if channel == "discord":
+            r = requests.get(dest, timeout=20)  # reading a webhook with its token sends nothing
+            return "ok" if r.status_code == 200 else "dead" if r.status_code == 404 else "unknown"
+    except (requests.RequestException, ValueError):
+        pass
+    return "unknown"
 
 
 def send_webhook(channel, url, post, res):

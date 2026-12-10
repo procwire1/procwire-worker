@@ -154,11 +154,52 @@ def claim(db, uid, cutoff, now):
     return bool(got)
 
 
+DEAD_TEXT = {
+    "telegram": ("Telegram disconnected", "Telegram says the bot was blocked or the chat is gone, so alerts cannot reach you. "
+                 "Open Telegram, start the bot again, then connect Telegram again in Settings > Integrations."),
+    "discord": ("Discord disconnected", "Discord says this webhook no longer exists (the webhook, channel or server was deleted). "
+                "Connect Discord again in Settings > Integrations."),
+    "slack": ("Slack disconnected", "Slack says this webhook no longer works (it was removed, the app was uninstalled or the channel was archived). "
+              "Connect Slack again in Settings > Integrations."),
+}
+
+
+def drop_place(db, u, chan):
+    """A place is clearly dead: show it as Not connected (empty its column) and send ONE notification.
+    Leads stay saved. The column is emptied first, so the same place is never reported twice."""
+    uid = u["user_id"]
+    db("PATCH", f"user_secrets?user_id=eq.{uid}", json={DEST_COL[chan]: None})
+    u[DEST_COL[chan]] = None
+    title, body = DEAD_TEXT[chan]
+    try:
+        db("POST", "notifications", json=[{"user_id": uid, "title": title, "body": body}])
+    except Exception as ex:  # noqa: BLE001  the notification is a bonus; the disconnect already happened
+        print(f"  user {uid[:8]} could not save the notification: {type(ex).__name__}")
+    print(f"  user {uid[:8]}: {chan} is gone, marked as not connected")
+
+
+def check_places(db, users, token, health):
+    """Quiet check of every connected Telegram / Discord place, before any alert is sent.
+    Only a clear 'dead' answer disconnects. A failed check never stops the run."""
+    for u in users:
+        for chan in ("telegram", "discord"):
+            dest = u.get(DEST_COL[chan])
+            if not dest or chan not in channels_of(u):
+                continue
+            try:
+                if health(chan, dest, token) == "dead":
+                    drop_place(db, u, chan)
+            except Exception as ex:  # noqa: BLE001
+                print(f"  user {u['user_id'][:8]} {chan} check failed: {type(ex).__name__}")
+
+
 def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.send_lead,
-        notify=radar.telegram, admin_chat=None, only_user=None, now=None):
+        notify=radar.telegram, admin_chat=None, only_user=None, now=None, health=radar.check_destination):
     """only_user: run just that user right now (manual "Run now"). Otherwise run every user who is due."""
     now = now or dt.datetime.now(dt.timezone.utc)
-    users = [u for u in load_users(db) if channels_of(u)]  # needs somewhere to send alerts
+    users = load_users(db)
+    check_places(db, [u for u in users if not only_user or u["user_id"] == only_user], token, health)
+    users = [u for u in users if channels_of(u)]  # needs somewhere to send alerts
     if only_user:
         users = [u for u in users if u["user_id"] == only_user]
     due, errors = [], []
@@ -234,8 +275,9 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
         wanted = c.get("alert_channels") if isinstance(c.get("alert_channels"), list) else []
         missing = [CHANNEL_NAME[x] for x in wanted if x in DEST_COL and not u.get(DEST_COL[x])]
         lost = {}  # place name -> alerts it did not accept
+        gone = set()  # places that clearly answered "I no longer exist"
 
-        def deliver(p, res, u=u, chans=chans, L=L, lost=lost):  # sent if at least one place accepted it
+        def deliver(p, res, u=u, chans=chans, L=L, lost=lost, gone=gone):  # sent if at least one place accepted it
             ok = False
             for chan in chans:
                 dest = u[DEST_COL[chan]]
@@ -244,6 +286,8 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
                 except Exception as ex:  # noqa: BLE001  one broken place must not stop the others
                     print(f"  send to {chan} failed: {type(ex).__name__}")
                     sent = False
+                if sent is False and chan != "telegram" and radar.webhook_is_dead(chan, dest):
+                    gone.add(chan)
                 if sent is False:
                     lost[CHANNEL_NAME[chan]] = lost.get(CHANNEL_NAME[chan], 0) + 1
                     L("warn", f"{CHANNEL_NAME[chan]} did not accept: {p['title'][:90]}")
@@ -343,6 +387,10 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
                   pack(below, short), True)
             if rows:
                 db("POST", "leads?on_conflict=user_id,link", headers=ignore, json=rows)
+            for chan in sorted(gone):  # one clear "disconnected" notice replaces the generic "Alert not sent" for that place
+                drop_place(db, u, chan)
+                lost.pop(CHANNEL_NAME[chan], None)
+                L("warn", f"{CHANNEL_NAME[chan]} is no longer connected. Connect it again in Settings > Integrations.")
             if rows and (lost or missing):
                 why = [f"{k}: {n} of {len(rows)} alert(s) failed" for k, n in lost.items()] + [f"{k}: not connected" for k in missing]
                 body = ". ".join(why) + ". Your leads are saved in the dashboard. Check the connection in Settings > Integrations."
