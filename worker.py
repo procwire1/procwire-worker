@@ -88,6 +88,10 @@ def providers_of(u):
     return p or [provider_of(u)]
 
 
+class Cancelled(Exception):
+    """The user pressed Cancel."""
+
+
 def provider_of(u):
     """Which AI this user's radar uses (set in the dashboard, default Gemini)."""
     p = (u.get("config") or {}).get("ai_provider")
@@ -153,10 +157,19 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
     for u in users:
         logs[u["user_id"]]("info", "Run started (you asked for it)." if only_user else "Run started (scheduled).")
 
+    def stop_if_cancelled(uid):
+        try:
+            row = (db("GET", f"automation_runs?user_id=eq.{uid}&automation_id=eq.radar&select=cancel_requested_at") or [{}])[0]
+            at = dt.datetime.fromisoformat(row["cancel_requested_at"].replace("Z", "+00:00"))
+        except Exception:  # noqa: BLE001  (no request, or could not check: keep going)
+            return
+        if dt.datetime.now(dt.timezone.utc) - at < dt.timedelta(minutes=20):
+            raise Cancelled
+
     def finish(uid, summary):
         try:
             db("PATCH", f"automation_runs?user_id=eq.{uid}&automation_id=eq.radar",
-               json={"last_finished_at": iso(dt.datetime.now(dt.timezone.utc)), "last_summary": summary[:200]})
+               json={"last_finished_at": iso(dt.datetime.now(dt.timezone.utc)), "last_summary": summary[:200], "cancel_requested_at": None})
         except Exception as ex:  # noqa: BLE001
             print(f"  user {uid[:8]} could not save run summary: {ex}")
     # fetch every distinct feed once, even if many users watch it
@@ -215,6 +228,7 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
             cfg = {**base,
                    "business_description": c.get("business_description", ""),
                    "keywords": c.get("keywords") or base.get("keywords", ""), "min_score": c.get("min_score", 7)}
+            stop_if_cancelled(uid)
             seen = {r["key"] for r in db("GET", f"seen?user_id=eq.{uid}&select=key&order=created_at.desc&limit=5000") or []}
             fresh, skipped_seen, skipped_kw, deferred, read, matched = [], [], [], [], 0, 0
             for line in radar.parse_feed_lines(c.get("rss_urls", [])):
@@ -252,14 +266,14 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
             chain = [(x, k) for x, k in chain if k]
             if not chain:
                 name = radar.AI_NAMES[providers_of(u)[0]]
-                L("error", f"No {name} API key is connected, so nothing was checked. Connect one in Settings > Integrations.")
+                L("error", f"No AI key found for {name}, so nothing was checked. Connect Gemini, OpenAI or Anthropic in Settings > Integrations and turn it on.")
                 finish(uid, f"Failed: no {name} API key")
                 continue
             scored, pending = [], fresh
             for n, (prov, key) in enumerate(chain):
                 ai = {**base["ai"], **((base.get("ai_models", {}).get(prov) or {}) if prov != "gemini" else {})}
                 got, skipped = radar.score_all(pending, {**cfg, "ai": ai}, key, gemini if prov == "gemini" else radar.AI_CALLS[prov],
-                                               log=lambda lv, m: L(lv, m, None, lv == "info"))
+                                               log=lambda lv, m: (stop_if_cancelled(uid), L(lv, m, None, lv == "info")))
                 scored += [x for x in got if x[1] is not None]
                 failed = [x for x in got if x[1] is None]
                 pending = [x[0] for x in failed] + list(skipped)
@@ -268,6 +282,7 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
                 if n + 1 < len(chain):
                     L("warn", f"{radar.AI_NAMES[prov]} failed, trying {radar.AI_NAMES[chain[n + 1][0]]}.")
             scored += failed
+            stop_if_cancelled(uid)  # last chance: after this, alerts go out
             skip = {radar.dedupe_key(p) for p in skipped}
             ignore = {"Prefer": "resolution=ignore-duplicates,return=minimal"}
             db("POST", "seen", headers=ignore, json=[{"user_id": uid, "key": radar.dedupe_key(p)} for p in fresh
@@ -301,6 +316,9 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
             L("ok", f"Finished: {summary}, {len(fresh)} checked by AI, {len(rows)} sent as lead(s)."
                     + (f" {len(deferred)} left for the next run." if deferred else ""))
             finish(uid, f"{len(fresh)} new post(s) checked, {len(rows)} lead(s)")
+        except Cancelled:
+            L("warn", "Finished: cancelled by you. No alerts were sent.")
+            finish(uid, "Cancelled by you")
         except Exception as ex:  # noqa: BLE001  one user's problem never stops the others
             print(f"  user {uid[:8]} failed: {ex}")
             L("error", f"Run failed: {ex}")
