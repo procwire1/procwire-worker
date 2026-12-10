@@ -207,11 +207,22 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
         where = " and ".join(CHANNEL_NAME[x] for x in chans)
         L = logs[uid]
 
-        def deliver(p, res, u=u, chans=chans, L=L):  # sent if at least one place accepted it
+        # chosen places that are not connected can never receive anything: count them as problems too
+        wanted = c.get("alert_channels") if isinstance(c.get("alert_channels"), list) else []
+        missing = [CHANNEL_NAME[x] for x in wanted if x in DEST_COL and not u.get(DEST_COL[x])]
+        lost = {}  # place name -> alerts it did not accept
+
+        def deliver(p, res, u=u, chans=chans, L=L, lost=lost):  # sent if at least one place accepted it
             ok = False
             for chan in chans:
                 dest = u[DEST_COL[chan]]
-                if (send(token, dest, p, res) if chan == "telegram" else radar.send_webhook(chan, dest, p, res)) is False:
+                try:
+                    sent = send(token, dest, p, res) if chan == "telegram" else radar.send_webhook(chan, dest, p, res)
+                except Exception as ex:  # noqa: BLE001  one broken place must not stop the others
+                    print(f"  send to {chan} failed: {type(ex).__name__}")
+                    sent = False
+                if sent is False:
+                    lost[CHANNEL_NAME[chan]] = lost.get(CHANNEL_NAME[chan], 0) + 1
                     L("warn", f"{CHANNEL_NAME[chan]} did not accept: {p['title'][:90]}")
                 else:
                     ok = True
@@ -309,6 +320,15 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
                   pack(below, short), True)
             if rows:
                 db("POST", "leads?on_conflict=user_id,link", headers=ignore, json=rows)
+            if rows and (lost or missing):
+                why = [f"{k}: {n} of {len(rows)} alert(s) failed" for k, n in lost.items()] + [f"{k}: not connected" for k in missing]
+                body = ". ".join(why) + ". Your leads are saved in the dashboard. Check the connection in Settings > Integrations."
+                L("error", f"Alerts not delivered. {body}")
+                try:
+                    db("POST", "notifications", json=[{"user_id": uid, "title": "Alert not sent", "body": body[:500],
+                                                      "action_id": "logs", "action_label": "View logs"}])
+                except Exception as ex:  # noqa: BLE001
+                    print(f"  user {uid[:8]} could not save the notification: {type(ex).__name__}")
             bad = [(p, err) for p, res, err in scored if res is None]
             if bad:
                 tell(radar.ai_error_text(bad, radar.AI_NAMES[prov]))
