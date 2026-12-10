@@ -53,8 +53,30 @@ class UserLog:
 
     def __init__(self, db, uid, kind):
         self.db, self.uid, self.kind, self.run_id = db, uid, kind, str(uuid.uuid4())
+        self.errors = []
+
+    def report(self):
+        """One notification with this run's errors. Not repeated while the same one is still unread."""
+        # these already have their own notification ("Run failed" / "Alert not sent")
+        own = ("Run failed", "No AI key", "Alerts not delivered")
+        found = [m for m in self.errors if not m.startswith(own) and "did not accept the message" not in m]
+        self.errors = []
+        if not found:
+            return
+        body = " | ".join(found[:3])[:460] + (f" (+{len(found) - 3} more)" if len(found) > 3 else "")
+        title = "Problem in your radar run"
+        try:
+            old = self.db("GET", f"notifications?user_id=eq.{self.uid}&status=eq.unread&select=title,body&limit=50") or []
+            if any(o.get("title") == title and o.get("body") == body for o in old):
+                return
+            self.db("POST", "notifications", json=[{"user_id": self.uid, "title": title, "body": body,
+                                                    "action_id": "logs", "action_label": "View logs"}])
+        except Exception:  # noqa: BLE001  a notification problem never breaks a run
+            pass
 
     def __call__(self, level, msg, detail=None, verbose=False):
+        if level == "error":
+            self.errors.append(redact(msg)[:200])
         try:
             self.db("POST", "run_logs", headers={"Prefer": "return=minimal"},
                     json=[{"user_id": self.uid, "run_id": self.run_id, "kind": self.kind, "level": level,
@@ -167,6 +189,7 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
             raise Cancelled
 
     def finish(uid, summary):
+        logs[uid].report()
         try:
             db("PATCH", f"automation_runs?user_id=eq.{uid}&automation_id=eq.radar",
                json={"last_finished_at": iso(dt.datetime.now(dt.timezone.utc)), "last_summary": summary[:200], "cancel_requested_at": None})
@@ -331,6 +354,7 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
                     print(f"  user {uid[:8]} could not save the notification: {type(ex).__name__}")
             bad = [(p, err) for p, res, err in scored if res is None]
             if bad:
+                L("error", f"{len(bad)} post(s) could not be scored by the AI. Check your AI key and quota.")
                 tell(radar.ai_error_text(bad, radar.AI_NAMES[prov]))
             print(f"  user {uid[:8]}: {len(fresh)} scored, {len(rows)} lead(s)")
             L("ok", f"Finished: {summary}, {len(fresh)} checked by AI, {len(rows)} sent as lead(s)."
