@@ -13,7 +13,7 @@ from datetime import date, datetime, timedelta, timezone
 from dataclasses import dataclass, field
 from email.header import decode_header, make_header
 from email.message import EmailMessage
-from email.utils import formatdate, make_msgid, parseaddr, parsedate_to_datetime
+from email.utils import formataddr, formatdate, getaddresses, make_msgid, parseaddr, parsedate_to_datetime
 from html import unescape
 
 import worker_common
@@ -104,8 +104,28 @@ def parse_message(uid: str, raw: bytes) -> Incoming:
                     headers=headers, received=received)
 
 
+def sent_to_address(inc: Incoming, own_address: str) -> str:
+    """The address the customer wrote to, when it is not the mailbox itself (for example a business address that forwards into
+    a Gmail box). Looks at the delivery headers first, then at the To line only if it holds a single address (a Cc or a
+    long To list could name someone else). Returns '' when there is nothing better than the mailbox address."""
+    own = (own_address or "").lower()
+    h = inc.headers or {}
+
+    def addrs(key):
+        return [a.lower() for _, a in getaddresses([h.get(key, "")]) if a and "@" in a]
+
+    for key in ("x-original-to", "x-forwarded-to", "delivered-to"):
+        for a in addrs(key):
+            if a != own:
+                return a
+    to = addrs("to")
+    if len(to) == 1 and to[0] != own:
+        return to[0]
+    return ""
+
+
 def build_reply(inc: Incoming, reply_text: str, from_addr: str, signature: str,
-                quote_original: bool, auto_sent: bool) -> EmailMessage:
+                quote_original: bool, auto_sent: bool, send_as: str = "", business_name: str = "") -> EmailMessage:
     body = reply_text.strip()
     if signature.strip():
         body += "\n\n" + signature.strip()
@@ -114,7 +134,12 @@ def build_reply(inc: Incoming, reply_text: str, from_addr: str, signature: str,
         body += f"\n\nOn {inc.date or 'an earlier date'}, {inc.sender_name or inc.sender_email} wrote:\n{quoted}"
 
     msg = EmailMessage()
-    msg["From"] = from_addr
+    send_as = send_as or sent_to_address(inc, from_addr)   # the setting wins; otherwise answer from the address the customer wrote to
+    if send_as:   # shown as the sender, and customer replies go back to it
+        msg["From"] = formataddr((business_name, send_as)) if business_name else send_as
+        msg["Reply-To"] = send_as
+    else:
+        msg["From"] = from_addr
     msg["To"] = inc.reply_to or inc.sender_email
     msg["Subject"] = inc.subject if inc.subject.lower().startswith("re:") else f"Re: {inc.subject}"
     msg["Date"] = formatdate(localtime=True)

@@ -3,6 +3,7 @@ user who switched it on. Settings come from user_automations.config, the mailbox
 what it did is saved in email_activity, and handled emails are remembered in email_seen (instead of data/log.csv and data/state.json)."""
 import datetime as dt
 import re
+import smtplib
 import time
 
 import radar
@@ -84,6 +85,8 @@ def build_cfg(u, base, shared_key=None):
             "imap_port": m_in.get("imap_port") or 993, "smtp_host": _txt(m_in.get("smtp_host"), 200),
             "smtp_port": m_in.get("smtp_port") or "", "smtp_security": _txt(m_in.get("smtp_security"), 10).lower(),
             "drafts_folder": _txt(m_in.get("drafts_folder"), 200)}
+    send_as = _txt(m_in.get("send_as"), 200).lower()
+    mail["send_as"] = send_as if re.fullmatch(r"[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+", send_as) else ""
     mail["drafts_folder_explicit"] = bool(mail["drafts_folder"])
     for k, v in PRESETS[preset].items():
         if not mail.get(k):
@@ -290,6 +293,17 @@ class Summary:
 
 
 # ---------- one email ----------
+def sender_refused(exc) -> bool:
+    """True when the mail server refused the message because of the "From" address (not the recipient, not a lost connection)."""
+    if isinstance(exc, smtplib.SMTPSenderRefused):
+        return True
+    if isinstance(exc, smtplib.SMTPResponseException) and 500 <= int(exc.smtp_code) < 600:
+        err = exc.smtp_error
+        text = (err.decode("utf-8", "ignore") if isinstance(err, bytes) else str(err)).lower()
+        return any(w in text for w in ("sender", "from address", "send as", "not authorized to send", "not allowed to send"))
+    return False
+
+
 def process_email(inc, cfg, mailbox, ai, state, knowledge, record):
     """Returns replied, drafted, escalated, skipped or duplicate. record(action, reason, reply) saves and reports it."""
     mode = cfg["mode"]
@@ -318,10 +332,25 @@ def process_email(inc, cfg, mailbox, ai, state, knowledge, record):
     if result["action"] == "escalate":
         return escalate(f"AI: {result['reason']}")
     send = mode == "send"          # anything but exactly "send" only saves a draft
-    msg = build_reply(inc, result["reply"], mailbox.user, cfg["business"]["signature"], cfg["quote_original"], auto_sent=send)
+    def make(auto_sent):
+        return build_reply(inc, result["reply"], mailbox.user, cfg["business"]["signature"], cfg["quote_original"], auto_sent=auto_sent,
+                           send_as=cfg["mail"].get("send_as", ""), business_name=cfg["business"].get("name", ""))
+    reason_text = result["reason"]
     state.add(inc.message_id)      # remembered BEFORE sending: a database hiccup afterwards can never cause a second reply
     try:
-        mailbox.send(msg) if send else mailbox.save_draft(msg)
+        if send:
+            try:
+                mailbox.send(make(True))
+            except Exception as e:  # noqa: BLE001
+                if not sender_refused(e):
+                    raise
+                # The mail server does not accept the "From" address (for example a business alias it does not know).
+                # Never send from another address: keep the reply as a draft so the owner can send it.
+                send = False
+                mailbox.save_draft(make(False))
+                reason_text = clip(f"Not sent: the mail server refused the sender address, so the reply was saved as a draft. {result['reason']}", 300)
+        else:
+            mailbox.save_draft(make(False))
     except Exception:
         state.release(inc.message_id)
         raise
@@ -331,7 +360,7 @@ def process_email(inc, cfg, mailbox, ai, state, knowledge, record):
         except Exception:  # noqa: BLE001  the reply is already made
             pass
     state.note_reply(inc.sender_email)
-    return record("replied" if send else "drafted", result["reason"], result["reply"])
+    return record("replied" if send else "drafted", reason_text, result["reply"])
 
 
 # ---------- all users ----------
@@ -400,7 +429,9 @@ def _run_user(db, u, base, token, shared_key, send, manual, now, mailbox_factory
                 except Exception as ex:  # noqa: BLE001  the email itself is already handled
                     print(f"  user {uid[:8]} could not save the activity row: {type(ex).__name__}")
                 who, subj = inc.sender_email, clip(inc.subject, 60)
-                if action == "drafted":
+                if action == "drafted" and cfg["mode"] == "send":
+                    L("warn", f"Draft saved for {who}: {subj} (not sent: {clip(reason, 140)})")
+                elif action == "drafted":
                     L("ok", f"Draft saved for {who}: {subj}")
                 elif action == "replied":
                     L("ok", f"Reply sent to {who}: {subj}")

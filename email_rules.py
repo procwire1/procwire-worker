@@ -24,7 +24,7 @@ def skip_reason(inc, cfg: dict, state, own_address: str) -> str | None:
 
     if not sender:
         return "no sender address"
-    if sender == own_address.lower():
+    if sender == own_address.lower() or (sender and sender == (cfg.get("mail") or {}).get("send_as", "")):
         return "email from our own address"
 
     # -- loop protection: automated mail must never get a reply --
