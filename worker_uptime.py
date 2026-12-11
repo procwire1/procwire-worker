@@ -121,6 +121,7 @@ def _run_user(db, u, token, send, get, cap, manual, now, sleep):
     L = wc.ModuleLog(db, uid, AUTO, "manual" if manual else "scheduled", redact)
     L("info", "Run started (you asked for it)." if manual else "Run started (scheduled).")
     try:
+        wc.stop_if_cancelled(db, uid, AUTO)
         sites, problems = normalize_sites(config, cap)
         for p in problems:
             L("warn", p)
@@ -132,11 +133,13 @@ def _run_user(db, u, token, send, get, cap, manual, now, sleep):
         st = settings(config)
         with ThreadPoolExecutor(max_workers=min(MAX_PARALLEL, len(sites))) as pool:
             results = list(pool.map(lambda s: check_site(s, st["retries"], st["retry_delay"], sleep, get), sites))
+        wc.stop_if_cancelled(db, uid, AUTO)  # the checks themselves cannot be interrupted; stop before anything is saved or sent
         state = {r["site_url"]: r for r in db("GET", f"uptime_state?user_id=eq.{uid}&select=*") or []}
         opened = {r["site_url"] for r in db("GET", f"uptime_incidents?user_id=eq.{uid}&ended_at=is.null&select=site_url") or []}
         chans = worker.channels_of(u)
         up_n = down_n = 0
         for site, (is_up, error, code, ms) in zip(sites, results):
+            wc.stop_if_cancelled(db, uid, AUTO)  # between sites: no more saving or alerts after Cancel
             url, name = site["url"], site["name"]
             status = "up" if is_up else "down"
             prev = state.get(url)
@@ -183,6 +186,9 @@ def _run_user(db, u, token, send, get, cap, manual, now, sleep):
         _forget_removed(db, uid, {s["url"] for s in sites}, now, state)
         L("ok", f"Finished: {len(sites)} site(s) checked, {up_n} up, {down_n} down.")
         wc.finish(db, uid, AUTO, f"{len(sites)} site(s) checked, {up_n} up, {down_n} down")
+    except wc.Cancelled:
+        L("warn", "Finished: cancelled by you. Sites not handled yet were skipped and no more alerts were sent.")
+        wc.finish(db, uid, AUTO, "Cancelled by you")
     except Exception as ex:  # noqa: BLE001  one user's problem never stops the others
         print(f"  user {uid[:8]} uptime failed: {type(ex).__name__}")
         L("error", f"Run failed: {ex}")

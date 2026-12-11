@@ -109,6 +109,22 @@ def finish(db, uid, automation_id, summary):
         print(f"  user {uid[:8]} could not save run summary: {type(ex).__name__}")
 
 
+class Cancelled(Exception):
+    """The user pressed "Cancel run" on the Logs page."""
+
+
+def stop_if_cancelled(db, uid, automation_id):
+    """Raise Cancelled if the user asked to stop this run in the last 20 minutes (same rule as Niche Radar in worker.py).
+    No request, or a database problem while checking: carry on. finish() clears the request."""
+    try:
+        row = (db("GET", f"automation_runs?user_id=eq.{uid}&automation_id=eq.{automation_id}&select=cancel_requested_at") or [{}])[0]
+        at = dt.datetime.fromisoformat(row["cancel_requested_at"].replace("Z", "+00:00"))
+    except Exception:  # noqa: BLE001
+        return
+    if dt.datetime.now(dt.timezone.utc) - at < dt.timedelta(minutes=20):
+        raise Cancelled
+
+
 def notify(db, uid, title, body, action_id=None, action_label=None):
     """In-app notification (the bell). A problem here never breaks a run."""
     try:

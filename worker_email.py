@@ -414,6 +414,7 @@ def _run_user(db, u, base, token, shared_key, send, manual, now, mailbox_factory
     summary = Summary(cfg["notify_on"], cfg["preview_chars"])
     counts = {}
     try:
+        wc.stop_if_cancelled(db, uid, AUTO)
         state = DbState(db, uid, now)
         ai = ai_factory(cfg, chain, models, L)
         limit, days = cfg["max_emails_per_run"], cfg["only_last_days"]
@@ -451,6 +452,7 @@ def _run_user(db, u, base, token, shared_key, send, manual, now, mailbox_factory
             for mid in uids:
                 if handled >= limit:
                     break
+                wc.stop_if_cancelled(db, uid, AUTO)  # between emails: an email that is being answered is always finished
                 inc = mb.fetch_one(mid)
                 if inc is None or state.seen(inc.message_id):
                     continue        # already handled in an earlier run: does not use up the limit
@@ -470,6 +472,9 @@ def _run_user(db, u, base, token, shared_key, send, manual, now, mailbox_factory
         total = sum(counts.values())
         L("ok", "Finished: " + (", ".join(f"{counts[k]} {k}" for k in ORDER if counts.get(k)) if total else "no new emails") + ".")
         wc.finish(db, uid, AUTO, _summary_text(counts))
+    except wc.Cancelled:
+        L("warn", "Finished: cancelled by you. Emails not handled yet stay unread and are picked up on the next run.")
+        wc.finish(db, uid, AUTO, "Cancelled by you")
     except Exception as ex:  # noqa: BLE001  one user's problem never stops the others
         msg = clip(redact(ex), 200)
         print(f"  user {uid[:8]} email run failed: {type(ex).__name__}")
