@@ -42,3 +42,14 @@ ai_retry_wait_seconds: 30
 
 # How many days the Logs page keeps its lines. The worker deletes older ones after each run.
 log_retention_days: 7
+
+# ---- Uptime Monitor ----
+uptime:
+  check_retention_days: 30   # the worker deletes check history older than this
+  max_sites: 20              # most sites checked per account
+
+# ---- Email Reply Agent ----
+email:
+  max_emails_hard_cap: 20       # most emails handled per run, whatever a user asks for
+  activity_retention_days: 90   # how long the Activity page keeps its rows
+  ai_models: {}                 # optional per provider lists, for example  gemini: [gemini-3.8-flash]. Empty = built-in lists
