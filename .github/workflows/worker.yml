@@ -1,15 +1,23 @@
 name: Procwire worker
 on:
   schedule:
-    - cron: "0 * * * *"   # every hour; each user's own schedule (1/3/6/12/24 h) is checked inside worker.py
+    # Every 30 minutes. Each automation checks inside the worker who is due: Radar and Email every 1/3/6/12/24 h, Uptime every 30 or 60 min.
+    # GitHub minutes: a PRIVATE repo gets 2,000 free minutes a month. One run every 30 minutes is about 1,440 (each run is rounded up to 1 minute).
+    # Running out stops ALL automations. To halve the cost change this to "0 * * * *" (hourly): Uptime then checks once an hour.
+    # A PUBLIC repo has unlimited minutes (this repo holds no secrets: they live in GitHub Secrets and Supabase).
+    - cron: "*/30 * * * *"
   workflow_dispatch:
     inputs:
       user_id:
         description: "Run only this user (set by the dashboard Run now button). Empty = all users who are due."
         required: false
         default: ""
+      automation:
+        description: "Run only this automation: radar, uptime or email (set by Run now). Empty = all of them."
+        required: false
+        default: ""
 concurrency:
-  group: procwire-worker-${{ inputs.user_id || 'scheduled' }}
+  group: procwire-worker-${{ inputs.user_id || 'scheduled' }}-${{ inputs.automation }}
   cancel-in-progress: false
 jobs:
   run:
@@ -32,4 +40,5 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}   # optional shared key for users without their own
           ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}     # optional: your chat, gets feed-failure alerts
           ONLY_USER_ID: ${{ inputs.user_id }}
-        run: python worker.py
+          ONLY_AUTOMATION: ${{ inputs.automation }}
+        run: python tick.py
