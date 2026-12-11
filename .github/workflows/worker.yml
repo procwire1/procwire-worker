@@ -1,23 +1,19 @@
-name: Procwire worker
+name: Procwire worker (manual, all automations)
+# No schedule any more: Niche Radar, Uptime Monitor and Email Reply Agent each have their own workflow (radar.yml, uptime.yml, email.yml).
+# This file stays only so old dashboards / old Run now calls keep working, and so you can start everything by hand. It never runs on its own.
 on:
-  schedule:
-    # Every 30 minutes. Each automation checks inside the worker who is due: Radar and Email every 1/3/6/12/24 h, Uptime every 30 or 60 min.
-    # GitHub minutes: a PRIVATE repo gets 2,000 free minutes a month. One run every 30 minutes is about 1,440 (each run is rounded up to 1 minute).
-    # Running out stops ALL automations. To halve the cost change this to "0 * * * *" (hourly): Uptime then checks once an hour.
-    # A PUBLIC repo has unlimited minutes (this repo holds no secrets: they live in GitHub Secrets and Supabase).
-    - cron: "*/30 * * * *"
   workflow_dispatch:
     inputs:
       user_id:
-        description: "Run only this user (set by the dashboard Run now button). Empty = all users who are due."
+        description: "Run only this user. Empty = all users who are due."
         required: false
         default: ""
       automation:
-        description: "Run only this automation: radar, uptime or email (set by Run now). Empty = all of them."
+        description: "Run only this automation: radar, uptime or email. Empty = all of them."
         required: false
         default: ""
 concurrency:
-  group: procwire-worker-${{ inputs.user_id || 'scheduled' }}-${{ inputs.automation }}
+  group: procwire-manual-${{ inputs.user_id || 'all' }}-${{ inputs.automation }}
   cancel-in-progress: false
 jobs:
   run:
@@ -37,8 +33,8 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}   # optional shared key for users without their own
-          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}     # optional: your chat, gets feed-failure alerts
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
           ONLY_USER_ID: ${{ inputs.user_id }}
           ONLY_AUTOMATION: ${{ inputs.automation }}
         run: python tick.py

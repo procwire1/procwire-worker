@@ -1,0 +1,37 @@
+name: Uptime Monitor
+on:
+  schedule:
+    # Every 30 minutes. Each user picks 30 or 60 min; the worker checks who is due. GitHub minutes: a PRIVATE repo gets 2,000 free minutes a month, and every run is rounded up to 1 minute. All three workflows together: Uptime every 30 min (~1,440) + Radar hourly (~720) + Email hourly (~720) = ~2,880, which is MORE than 2,000. Fix: make the repo public (it holds no secrets) or change a cron below to "0 */3 * * *". Running out stops ALL automations.
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      user_id:
+        description: "Run only this user (set by the dashboard Run now button). Empty = all users who are due."
+        required: false
+        default: ""
+concurrency:
+  group: procwire-uptime-${{ inputs.user_id || 'scheduled' }}
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt
+      - name: Run Uptime Monitor
+        env:
+          PYTHONUNBUFFERED: "1"
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}   # optional shared key for users without their own
+          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}     # optional: your chat, gets feed-failure alerts
+          ONLY_USER_ID: ${{ inputs.user_id }}
+          ONLY_AUTOMATION: uptime
+        run: python tick.py
