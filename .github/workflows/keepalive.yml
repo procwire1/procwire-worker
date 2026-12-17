@@ -1,0 +1,27 @@
+name: Keepalive
+on:
+  schedule:
+    - cron: "17 3 1 * *"
+  workflow_dispatch:
+permissions:
+  actions: write
+  contents: write
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Record activity and make sure the schedules are on
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          date -u +%F > .keepalive
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add .keepalive
+          git commit -m "keepalive $(cat .keepalive)" || true
+          git push || true
+          for wf in radar.yml uptime.yml email.yml keepalive.yml; do
+            gh workflow enable "$wf" || true
+          done
