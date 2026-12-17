@@ -130,12 +130,20 @@ def sb(method, path, headers=None, **kw):
     return r.json() if r.text else None
 
 
+def load_secrets(db, user_ids):
+    """Decrypted secrets (AI keys, webhooks, mailbox password, Telegram chat id) for these users, {user_id: row}.
+    They live in Supabase Vault; only this service-key-only function can read them. Never log the result."""
+    if not user_ids:
+        return {}
+    rows = db("POST", "rpc/worker_load_secrets", json={"p_user_ids": list(user_ids)}) or []
+    return {s["user_id"]: s for s in rows}
+
+
 def load_users(db):
     ua = db("GET", "user_automations?automation_id=eq.radar&enabled=eq.true&select=user_id,config,interval_hours") or []
     if not ua:
         return []
-    ids = ",".join(u["user_id"] for u in ua)
-    sec = {s["user_id"]: s for s in db("GET", f"user_secrets?user_id=in.({ids})&select=*") or []}
+    sec = load_secrets(db, [u["user_id"] for u in ua])
     return [{**u, **sec.get(u["user_id"], {})} for u in ua]
 
 
@@ -165,10 +173,10 @@ DEAD_TEXT = {
 
 
 def drop_place(db, u, chan):
-    """A place is clearly dead: show it as Not connected (empty its column) and send ONE notification.
-    Leads stay saved. The column is emptied first, so the same place is never reported twice."""
+    """A place is clearly dead: show it as Not connected (empty it) and send ONE notification.
+    Leads stay saved. The place is emptied first, so the same place is never reported twice."""
     uid = u["user_id"]
-    db("PATCH", f"user_secrets?user_id=eq.{uid}", json={DEST_COL[chan]: None})
+    db("POST", "rpc/worker_clear_secret", json={"p_user": uid, "p_kind": chan})
     u[DEST_COL[chan]] = None
     title, body = DEAD_TEXT[chan]
     try:

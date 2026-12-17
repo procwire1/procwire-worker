@@ -77,8 +77,7 @@ def load_users(db, automation_id):
     ua = db("GET", f"user_automations?automation_id=eq.{automation_id}&enabled=eq.true&select=user_id,config,interval_hours") or []
     if not ua:
         return []
-    ids = ",".join(u["user_id"] for u in ua)
-    sec = {s["user_id"]: s for s in db("GET", f"user_secrets?user_id=in.({ids})&select=*") or []}
+    sec = worker.load_secrets(db, [u["user_id"] for u in ua])
     return [{**u, "config": u.get("config") or {}, **sec.get(u["user_id"], {})} for u in ua]
 
 
