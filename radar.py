@@ -270,7 +270,7 @@ def score_all(posts, cfg, api_key, gemini=call_gemini, log=None):
             outs = list(pool.map(lambda p: score_post(p, cfg, api_key, gemini), chunk))
         for p, (res, err) in zip(chunk, outs):
             if res is None:
-                print(f"    AI failed: {p['title'][:50]} -> {err[:200]}")
+                print(f"    AI failed on one post -> {err[:200]}")
                 if log:
                     log("warn", f"The AI could not score \"{p['title'][:60]}\": {err[:120]}")
         results += [(p, res, err) for p, (res, err) in zip(chunk, outs)]
@@ -477,7 +477,7 @@ def run(cfg, dry_run=False, gemini=call_gemini):
     for p, res, err in scored:
         if res is None:
             continue
-        print(f"  score {res['score']}: {p['title'][:70]}")
+        print(f"  score {res['score']}")
         if res["score"] < cfg["min_score"]:
             continue
         if dry_run:

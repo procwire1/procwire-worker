@@ -433,6 +433,8 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
 
 
 if __name__ == "__main__":
+    import logsafe
+    logsafe.install()
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     if not (URL.startswith("http") and KEY and token):
         sys.exit("Missing SUPABASE_URL, SUPABASE_SERVICE_KEY or TELEGRAM_BOT_TOKEN")

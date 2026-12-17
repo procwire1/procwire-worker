@@ -9,6 +9,7 @@ import os
 import re
 import sys
 
+import logsafe
 import radar
 import worker
 import worker_email
@@ -56,6 +57,7 @@ def run_all(env, runners=None, base=None):
 
 
 def main(env=None):
+    logsafe.install()   # the GitHub run log may be public: no addresses, host names, full user ids or emails in it
     env = os.environ if env is None else env
     if not (worker.URL.startswith("http") and worker.KEY):
         sys.exit("Missing SUPABASE_URL or SUPABASE_SERVICE_KEY")
