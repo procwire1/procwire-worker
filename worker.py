@@ -357,7 +357,7 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
                 continue
             scored, pending = [], fresh
             for n, (prov, key) in enumerate(chain):
-                ai = {**base["ai"], **((base.get("ai_models", {}).get(prov) or {}) if prov != "gemini" else {})}
+                ai = {**base["ai"], "models": None, **(base.get("ai_models", {}).get(prov) or {})} if prov != "gemini" else base["ai"]
                 got, skipped = radar.score_all(pending, {**cfg, "ai": ai}, key, gemini if prov == "gemini" else radar.AI_CALLS[prov],
                                                log=lambda lv, m: (stop_if_cancelled(uid), L(lv, m, None, lv == "info")))
                 scored += [x for x in got if x[1] is not None]

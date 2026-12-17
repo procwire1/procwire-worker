@@ -8,11 +8,15 @@ import time
 
 import requests
 
+import keypool
+
 # Models are tried in this order and the first one that works is used for the run.
 # Model names change over time. Override them in config.yaml with ai.model (your first choice)
 # and ai.fallback_models (your backup list).
 DEFAULT_MODELS = {
-    "gemini": ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"],
+    # gemini-3.7-flash and gemini-3.5-flash are only aliases of 3.8 / 3.6 (Google routes them), so they are not real backups.
+    # gemini-3.1-flash-lite is still served until May 2027; after that it is skipped automatically (404).
+    "gemini": ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
     "openai": ["gpt-5.4-mini", "gpt-5-mini", "gpt-5.4-nano", "gpt-5-nano"],
     "anthropic": ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"],
 }
@@ -24,10 +28,11 @@ FATAL_HINTS = ("api key not valid", "invalid api key", "incorrect api key", "api
 
 
 class AIError(Exception):
-    def __init__(self, message: str, status: int | None = None, fatal: bool = False):
+    def __init__(self, message: str, status: int | None = None, fatal: bool = False, body: str = ""):
         super().__init__(message)
         self.status = status
         self.fatal = fatal
+        self.body = body          # the full answer text of the provider (used to tell a daily quota from a per-minute limit)
 
 
 def _is_fatal(status: int | None, text: str) -> bool:
@@ -35,7 +40,7 @@ def _is_fatal(status: int | None, text: str) -> bool:
     return status == 401 or any(h in low for h in FATAL_HINTS)
 
 
-def _post(url: str, headers: dict, payload: dict, retries: int = 2) -> dict:
+def _post(url: str, headers: dict, payload: dict, retries: int = 2, rotate_429: bool = False) -> dict:
     err, status = "unknown error", None
     for attempt in range(retries):
         try:
@@ -48,9 +53,11 @@ def _post(url: str, headers: dict, payload: dict, retries: int = 2) -> dict:
             status = r.status_code
             err = f"HTTP {status}: {r.text[:300]}"
             if _is_fatal(status, r.text):
-                raise AIError(err, status, fatal=True)
+                raise AIError(err, status, fatal=True, body=r.text[:2000])
+            if status == 429 and rotate_429:
+                raise AIError(err, status, body=r.text[:2000])   # another key is waiting: no pause, switch at once
             if status not in (429, 500, 502, 503, 504):
-                raise AIError(err, status)           # e.g. 404 model not found: no point retrying
+                raise AIError(err, status, body=r.text[:2000])   # e.g. 404 model not found: no point retrying
         if attempt < retries - 1:
             time.sleep(2 ** attempt * 2)
     raise AIError(err, status)
@@ -185,12 +192,16 @@ class AIClient:
                 gen = {"responseMimeType": "application/json"}
                 if use_temp:
                     gen["temperature"] = self.temperature
-                data = _post(
-                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                    {"x-goog-api-key": self.key, "Content-Type": "application/json"},
-                    {"systemInstruction": {"parts": [{"text": system}]},
-                     "contents": [{"role": "user", "parts": [{"text": user}]}],
-                     "generationConfig": gen})
+                keys = keypool.split_keys(self.key) or [self.key]    # one key, or several (commas / new lines): used in turn
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                body = {"systemInstruction": {"parts": [{"text": system}]},
+                        "contents": [{"role": "user", "parts": [{"text": user}]}],
+                        "generationConfig": gen}
+                try:
+                    data = keypool.call(model, keys, lambda k: _post(
+                        url, {"x-goog-api-key": k, "Content-Type": "application/json"}, body, rotate_429=len(keys) > 1))
+                except keypool.AllKeysFailed as e:
+                    raise AIError(str(e), e.status, fatal=(e.kind == "dead"))
                 return data["candidates"][0]["content"]["parts"][0]["text"]
             if self.provider == "openai":
                 payload = {"model": model, "response_format": {"type": "json_object"},

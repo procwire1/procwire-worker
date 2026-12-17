@@ -16,6 +16,8 @@ from pathlib import Path
 
 import feedparser
 import requests
+
+import keypool
 import yaml
 
 ROOT = Path(__file__).parent
@@ -181,7 +183,12 @@ JSON_ASK = (
 
 
 def call_gemini(model, prompt, api_key):
+    """api_key can hold several keys (separated by commas / new lines): they are used in turn, see keypool.py."""
     model = model.removeprefix("models/")
+    return keypool.call(model, api_key, lambda key: _gemini_once(model, prompt, key))
+
+
+def _gemini_once(model, prompt, api_key):
     r = requests.post(
         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
         headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
@@ -197,7 +204,7 @@ def call_gemini(model, prompt, api_key):
         timeout=60,
     )
     if r.status_code != 200:
-        raise RuntimeError(f"{model}: HTTP {r.status_code} {r.text[:150]}")
+        raise keypool.HttpError(f"{model}: HTTP {r.status_code} {r.text[:150]}", r.status_code, r.text[:2000])
     return finish_result(json.loads(r.json()["candidates"][0]["content"]["parts"][0]["text"]))
 
 
@@ -240,12 +247,24 @@ AI_CALLS = {"gemini": call_gemini, "openai": call_openai, "anthropic": call_anth
 AI_NAMES = {"gemini": "Gemini", "openai": "OpenAI", "anthropic": "Anthropic"}
 
 
+def models_of(ai):
+    """The models to try, best first: ai.models (a list) or, in older settings, primary_model then fallback_model."""
+    m = ai.get("models")
+    m = [m] if isinstance(m, str) else (m or [])
+    out = []
+    for x in list(m) or [ai.get("primary_model"), ai.get("fallback_model")]:
+        x = str(x or "").strip()
+        if x and x not in out:
+            out.append(x)
+    return out
+
+
 def score_post(post, cfg, api_key, gemini=call_gemini):
-    """Primary model, then fallback; if both fail wait and do one more round."""
+    """Each model in turn (best first); if all fail wait and do one more round."""
     ai, err = cfg["ai"], "unknown error"
     prompt = build_prompt(cfg["business_description"], post)
     for rnd in (1, 2):
-        for model in (ai["primary_model"], ai["fallback_model"]):
+        for model in models_of(ai):
             try:
                 return gemini(model, prompt, api_key), None
             except Exception as ex:  # noqa: BLE001

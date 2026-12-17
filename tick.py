@@ -3,12 +3,13 @@ Runs the automations in this order: Uptime Monitor (fast), Email Reply Agent, Ni
 others still run, and the run turns red at the end so it is noticed.
 
 Environment: SUPABASE_URL, SUPABASE_SERVICE_KEY (always); TELEGRAM_BOT_TOKEN (Telegram alerts, and Radar needs it);
-GEMINI_API_KEY (optional shared key); ADMIN_CHAT_ID (optional); ONLY_USER_ID and ONLY_AUTOMATION (set by the dashboard "Run now").
+GEMINI_API_KEY (optional shared key; can hold several keys separated by commas, they are used in turn); ADMIN_CHAT_ID (optional); ONLY_USER_ID and ONLY_AUTOMATION (set by the dashboard "Run now").
 """
 import os
 import re
 import sys
 
+import keypool
 import logsafe
 import radar
 import worker
@@ -30,11 +31,23 @@ def parse_env(env):
     return only, auto
 
 
+def tell_owner(token, admin_chat, send=None):
+    """If a shared Gemini key was rejected or used up its daily quota during this run, send the owner one short Telegram message."""
+    found = keypool.problems()
+    if not (found and token and admin_chat):
+        return
+    try:
+        (send or radar.telegram)(token, admin_chat, "Procwire: Gemini key problem\n" + "\n".join("- " + p for p in found))
+    except Exception as ex:  # noqa: BLE001  an alert must never break the run
+        print(f"could not tell the owner: {type(ex).__name__}")
+
+
 def run_all(env, runners=None, base=None):
     """Run the chosen automations. Returns the list of automations that failed."""
     only, auto = parse_env(env)
     token = env.get("TELEGRAM_BOT_TOKEN") or None
-    shared = env.get("GEMINI_API_KEY") or None
+    shared = env.get("GEMINI_API_KEY") or None   # one key, or several separated by commas / new lines
+    keypool.register_shared(shared)
     base = base if base is not None else radar.load_config()
     runners = runners or {
         "uptime": lambda: worker_uptime.run(base, token, only_user=only),
@@ -53,6 +66,7 @@ def run_all(env, runners=None, base=None):
         except Exception as ex:  # noqa: BLE001  one automation failing never stops the others
             failed.append(name)
             print(f"{name} failed: {type(ex).__name__}: {worker.redact(ex)}")
+    tell_owner(token, env.get("ADMIN_CHAT_ID"))
     return failed
 
 

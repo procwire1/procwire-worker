@@ -9,6 +9,7 @@ from urllib.parse import quote, urljoin, urlsplit
 
 import requests
 
+import keypool
 import radar
 import worker
 
@@ -38,6 +39,8 @@ def make_redactor(secrets):
             values.add(v)
             if " " in v:                       # Gmail shows app passwords as "abcd efgh ijkl mnop"
                 values.add(v.replace(" ", ""))
+            if col == "gemini_key":            # several keys in one value: hide each one on its own too
+                values.update(k for k in keypool.split_keys(v) if len(k) >= 8)
     ordered = sorted(values, key=len, reverse=True)
 
     def redact(text):

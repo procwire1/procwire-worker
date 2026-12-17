@@ -23,8 +23,11 @@ business_description: >
   businesses and solo founders time and money.
 
 ai:
-  primary_model: gemini-3.6-flash        # change if Google retires it
-  fallback_model: gemini-3.5-flash-lite
+  models:                                # tried in this order; if one fails the next is used (a retired model is skipped)
+    - gemini-3.6-flash
+    - gemini-3.5-flash-lite
+    - gemini-3.8-flash
+    - gemini-3.1-flash-lite
   batch_size: 2                          # posts sent to the AI at the same time
   batch_delay_seconds: 10                # pause between groups
 
