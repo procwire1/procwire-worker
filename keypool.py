@@ -176,7 +176,7 @@ def run(models, keys, fn):
             print(f"  Gemini key #{n} of {len(ks)} failed on every model, trying key #{n + 1}")
     all_dead = all(is_dead(k) for k in ks)
     if last is not None:
-        raise AllKeysFailed(str(last)[:300] if not multi else f"all {len(ks)} keys failed. Last error: {str(last)[:200]}",
+        raise AllKeysFailed(str(last)[:300],
                             status, "dead" if all_dead else "limit")
     raise AllKeysFailed("every key and model is resting or unavailable right now" if tried is False else "failed",
                         None if all_dead else 429, "dead" if all_dead else "limit")
