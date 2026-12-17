@@ -6,6 +6,7 @@ import re
 import smtplib
 import time
 
+import keypool
 import radar
 import worker
 import worker_common as wc
@@ -115,7 +116,7 @@ def build_cfg(u, base, shared_key=None):
     em = (base.get("email") or {}) if isinstance(base, dict) else {}
     providers = [p for p in (c.get("ai_providers") if isinstance(c.get("ai_providers"), list) else []) if p in KEY_COL] or ["gemini"]
     providers = list(dict.fromkeys(providers))
-    chain = [(p, u.get(KEY_COL[p]) or (shared_key if p == "gemini" else None)) for p in providers]
+    chain = [(p, keypool.key_for(u.get(KEY_COL[p]), shared_key if p == "gemini" else None)) for p in providers]
     chain = [(p, k) for p, k in chain if k]
     if not chain:
         raise ConfigError(f"No AI key found for {radar.AI_NAMES[providers[0]]}. Connect Gemini, OpenAI or Anthropic in Settings > Integrations.")

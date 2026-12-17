@@ -9,6 +9,7 @@ import uuid
 
 import requests
 
+import keypool
 import radar
 
 URL = os.getenv("SUPABASE_URL", "").rstrip("/") + "/rest/v1"
@@ -348,7 +349,7 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
                 finish(uid, "No new posts")
                 continue
             L("info", f"{matched} new post(s) match your keywords." + (f" Checking the first {cap} now." if matched > cap else ""))
-            chain = [(x, u.get(KEY_COL[x]) or (shared_key if x == "gemini" else None)) for x in providers_of(u)]
+            chain = [(x, keypool.key_for(u.get(KEY_COL[x]), shared_key if x == "gemini" else None)) for x in providers_of(u)]
             chain = [(x, k) for x, k in chain if k]
             if not chain:
                 name = radar.AI_NAMES[providers_of(u)[0]]

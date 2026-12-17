@@ -183,9 +183,7 @@ JSON_ASK = (
 
 
 def call_gemini(model, prompt, api_key):
-    """api_key can hold several keys (separated by commas / new lines): they are used in turn, see keypool.py."""
-    model = model.removeprefix("models/")
-    return keypool.call(model, api_key, lambda key: _gemini_once(model, prompt, key))
+    return _gemini_once(model.removeprefix("models/"), prompt, api_key)
 
 
 def _gemini_once(model, prompt, api_key):
@@ -260,15 +258,15 @@ def models_of(ai):
 
 
 def score_post(post, cfg, api_key, gemini=call_gemini):
-    """Each model in turn (best first); if all fail wait and do one more round."""
+    """First key: every model in turn (best first); when the last model failed too, the next key starts again from the first model.
+    If everything failed, wait and do one more round."""
     ai, err = cfg["ai"], "unknown error"
     prompt = build_prompt(cfg["business_description"], post)
     for rnd in (1, 2):
-        for model in models_of(ai):
-            try:
-                return gemini(model, prompt, api_key), None
-            except Exception as ex:  # noqa: BLE001
-                err = str(ex)
+        try:
+            return keypool.run(models_of(ai), api_key, lambda model, key: gemini(model, prompt, key)), None
+        except Exception as ex:  # noqa: BLE001
+            err = str(ex)
         if rnd == 1:
             time.sleep(cfg["ai_retry_wait_seconds"])
     return None, err

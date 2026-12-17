@@ -149,6 +149,8 @@ class AIClient:
         self.models = build_model_list({**cfg, "ai": ai})
         self.active = 0                       # index of the model that worked last
         self.key = key
+        self.keys = keypool.split_keys(key) if provider == "gemini" else []
+        self.keys = self.keys or [key]        # only the owner's shared Gemini key can be a list; users have one key per provider
         self.temperature = float(cfg["ai"].get("temperature", 0.3))
 
     @property
@@ -160,11 +162,13 @@ class AIClient:
         return parse_result(self._call_with_fallback(system, user))
 
     def _call_with_fallback(self, system: str, user: str) -> str:
+        if len(self.keys) > 1:
+            return self._call_with_keys(system, user)
         last: AIError | None = None
         for i in range(self.active, len(self.models)):
             model = self.models[i]
             try:
-                text = self._call(model, system, user)
+                text = self._call(model, system, user, self.keys[0])
             except AIError as e:
                 if e.fatal:
                     raise AIError(f"{self.provider} rejected your API key or account: {e}", e.status, True)
@@ -177,31 +181,37 @@ class AIClient:
             return text
         raise AIError(f"All {len(self.models)} models failed. Last error: {last}")
 
-    def _call(self, model: str, system: str, user: str) -> str:
+    def _call_with_keys(self, system: str, user: str) -> str:
+        """The owner's pool of Gemini keys: the first key tries every model in order; when the last model failed too,
+        the next key starts again from the first model."""
+        try:
+            return keypool.run(self.models, self.keys, lambda model, key: self._call(model, system, user, key))
+        except keypool.AllKeysFailed as e:
+            raise AIError(str(e), e.status, fatal=(e.kind == "dead"))
+
+    def _call(self, model: str, system: str, user: str, key: str | None = None) -> str:
+        key = key or self.keys[0]
         use_temp = supports_temperature(self.provider, model)
         try:
-            return self._request(model, system, user, use_temp)
+            return self._request(model, system, user, use_temp, key)
         except AIError as e:
             if use_temp and e.status == 400 and "temperature" in str(e).lower():
-                return self._request(model, system, user, False)   # model wants its default
+                return self._request(model, system, user, False, key)   # model wants its default
             raise
 
-    def _request(self, model: str, system: str, user: str, use_temp: bool) -> str:
+    def _request(self, model: str, system: str, user: str, use_temp: bool, key: str | None = None) -> str:
+        key = key or self.keys[0]
         try:
             if self.provider == "gemini":
                 gen = {"responseMimeType": "application/json"}
                 if use_temp:
                     gen["temperature"] = self.temperature
-                keys = keypool.split_keys(self.key) or [self.key]    # one key, or several (commas / new lines): used in turn
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
                 body = {"systemInstruction": {"parts": [{"text": system}]},
                         "contents": [{"role": "user", "parts": [{"text": user}]}],
                         "generationConfig": gen}
-                try:
-                    data = keypool.call(model, keys, lambda k: _post(
-                        url, {"x-goog-api-key": k, "Content-Type": "application/json"}, body, rotate_429=len(keys) > 1))
-                except keypool.AllKeysFailed as e:
-                    raise AIError(str(e), e.status, fatal=(e.kind == "dead"))
+                data = _post(url, {"x-goog-api-key": key, "Content-Type": "application/json"}, body,
+                             rotate_429=len(self.keys) > 1)        # with a pool a 429 moves on at once, no waiting
                 return data["candidates"][0]["content"]["parts"][0]["text"]
             if self.provider == "openai":
                 payload = {"model": model, "response_format": {"type": "json_object"},
@@ -210,7 +220,7 @@ class AIClient:
                 if use_temp:
                     payload["temperature"] = self.temperature
                 data = _post("https://api.openai.com/v1/chat/completions",
-                             {"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"},
+                             {"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
                              payload)
                 return data["choices"][0]["message"]["content"]
             payload = {"model": model, "max_tokens": 800, "system": system,
@@ -218,7 +228,7 @@ class AIClient:
             if use_temp:
                 payload["temperature"] = self.temperature
             data = _post("https://api.anthropic.com/v1/messages",
-                         {"x-api-key": self.key, "anthropic-version": "2023-06-01",
+                         {"x-api-key": key, "anthropic-version": "2023-06-01",
                           "Content-Type": "application/json"}, payload)
             return "".join(b.get("text", "") for b in data["content"] if b.get("type") == "text")
         except (KeyError, IndexError, TypeError):

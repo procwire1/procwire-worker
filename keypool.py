@@ -1,9 +1,9 @@
-"""Several API keys for one provider (Gemini), used one after the other.
-call(model, keys, fn) tries the keys in turn: a key that is rate limited or out of quota for that model is skipped for a while,
-a key that is rejected (invalid, expired, disabled) is skipped for the rest of the run, and the next key is tried at once.
-Only when every key failed does the caller see an error (then the usual fallback to the next MODEL happens).
-With a single key nothing changes: the call is made as before and its error is passed on unchanged.
-The state lives in memory for one run of the worker. No key is ever printed or stored here (keys are only compared by a short hash)."""
+"""The owner's pool of Gemini keys. Order of use: the first key tries every model in the list (any error -> next model);
+when the last model failed too, the next key starts again from the first model. run(models, keys, fn) does this.
+A rejected key (invalid, expired, disabled) is skipped for the rest of the run; with several keys a key/model that is rate limited
+rests for a short time (a daily quota: for the run). A model Google no longer has (404) is skipped for the run.
+Users bring ONE key per provider (key_for): only the owner's shared key can be a list.
+The state lives in memory for one run. No key is ever printed or stored here (keys are only compared by a short hash)."""
 import hashlib
 import math
 import re
@@ -116,69 +116,76 @@ def _note(fp, kind, text):
         _events[fp + kind] = text
 
 
-# ---------- the call ----------
-def call(model, keys, fn):
-    """fn(key) makes one request with that key and returns the result (or raises). Tries the keys in turn."""
-    ks = split_keys(keys) if isinstance(keys, str) else [k for k in keys if k]
-    if not ks:
-        raise AllKeysFailed("no API key", kind="dead")
+# ---------- bookkeeping per key and model ----------
+def is_dead(key):
+    with _lock:
+        return fingerprint(key) in _dead
+
+
+def skip(model, key, multi=True):
+    """True if this model is gone, or (with several keys) this key is resting for this model."""
     with _lock:
         if model in _gone:
-            raise HttpError(f"{model}: HTTP 404 this model is not available (skipped for this run)", 404)
-    fps = tuple(fingerprint(k) for k in ks)
-    n = len(ks)
+            return True
+        return multi and _cool.get((fingerprint(key), model), 0) > time.monotonic()
 
-    if n == 1:      # one key: exactly the old behaviour, only note a rejected key for the owner
-        try:
-            return fn(ks[0])
-        except Exception as e:  # noqa: BLE001
-            kind, _ = classify(e)
-            with _lock:
-                if kind == "gone":
-                    _gone.add(model)
-                elif kind == "dead":
-                    _note(fps[0], "dead", "The Gemini key was rejected (invalid, expired or disabled). Replace it in the GEMINI_API_KEY secret.")
-                elif kind == "limit":
-                    _note(fps[0], "limit:" + model, f"The Gemini key hit its limit on {model}.")
-            raise
 
+def record(model, key, exc, multi=True):
+    """Remember what a failure means for this key / model. Returns the kind (see classify)."""
+    kind, secs = classify(exc)
+    fp = fingerprint(key)
     with _lock:
-        start = _sticky.get((fps, model), 0)
-    last, tried_status = None, None
-    for off in range(n):
-        i = (start + off) % n
-        fp = fps[i]
-        with _lock:
-            if fp in _dead or _cool.get((fp, model), 0) > time.monotonic():
-                continue
-        try:
-            result = fn(ks[i])
-        except Exception as e:  # noqa: BLE001
-            kind, secs = classify(e)
-            if kind == "other":
-                raise                                  # not the key's fault: the caller retries / uses the next model
-            if kind == "gone":
-                with _lock:
-                    _gone.add(model)
-                raise
-            last, tried_status = e, _status(e)
-            with _lock:
-                if kind == "dead":
-                    _dead[fp] = "rejected"
-                    _note(fp, "dead", f"Gemini key #{i + 1} of {n} was rejected (invalid, expired or disabled). Replace it in the GEMINI_API_KEY secret.")
-                else:
-                    _cool[(fp, model)] = time.monotonic() + secs
-                    if secs >= LONG_COOLDOWN:
-                        _note(fp, "limit:" + model, f"Gemini key #{i + 1} of {n} reached its daily limit on {model}.")
-            print(f"  Gemini key #{i + 1} of {n}: {'rejected' if kind == 'dead' else 'at its limit'} on {model}, trying the next key")
+        if kind == "gone":
+            _gone.add(model)
+        elif kind == "dead":
+            _dead[fp] = "rejected"
+            _note(fp, "dead", "A Gemini key was rejected (invalid, expired or disabled). Replace it in the GEMINI_API_KEY secret.")
+        elif kind in ("limit", "noaccess"):
+            if multi:
+                _cool[(fp, model)] = time.monotonic() + secs
+            if secs >= LONG_COOLDOWN and kind == "limit":
+                _note(fp, "limit:" + model, f"A Gemini key reached its daily limit on {model}.")
+    return kind
+
+
+def run(models, keys, fn):
+    """Key by key, model by model: the first key tries every model in order (any error -> next model); when the last model
+    also failed, the next key starts again from the first model. fn(model, key) makes one request.
+    A rejected key skips its remaining models. Raises AllKeysFailed (with the last error) when nothing worked."""
+    ks = split_keys(keys) if isinstance(keys, str) else [k for k in (keys or []) if k]
+    if not ks:
+        ks = [str(keys).strip()] if isinstance(keys, str) and keys.strip() else [""]   # a short key is used as it is; no key: let the call report it
+    models = [m for m in models if m]
+    multi = len(ks) > 1
+    last, status, tried = None, None, False
+    for n, key in enumerate(ks, 1):
+        if is_dead(key):
             continue
-        with _lock:
-            _sticky[(fps, model)] = i
-        return result
-
-    with _lock:
-        all_dead = all(fp in _dead for fp in fps)
+        for model in models:
+            if skip(model, key, multi):
+                continue
+            tried = True
+            try:
+                return fn(model, key)
+            except Exception as e:  # noqa: BLE001
+                kind = record(model, key, e, multi)
+                last, status = e, _status(e)
+                if kind == "dead":
+                    break
+        if multi and n < len(ks):
+            print(f"  Gemini key #{n} of {len(ks)} failed on every model, trying key #{n + 1}")
+    all_dead = all(is_dead(k) for k in ks)
     if last is not None:
-        raise AllKeysFailed(f"all {n} keys failed for {model}. Last error: {str(last)[:160]}", tried_status, "dead" if all_dead else "limit")
-    raise AllKeysFailed(f"all {n} keys are {'rejected' if all_dead else 'at their limit'} for {model} right now",
+        raise AllKeysFailed(str(last)[:300] if not multi else f"all {len(ks)} keys failed. Last error: {str(last)[:200]}",
+                            status, "dead" if all_dead else "limit")
+    raise AllKeysFailed("every key and model is resting or unavailable right now" if tried is False else "failed",
                         None if all_dead else 429, "dead" if all_dead else "limit")
+
+
+def key_for(user_key, shared_key):
+    """Users bring ONE key per provider (only the first is used if several were pasted); the owner's shared key may be a pool."""
+    u = str(user_key or "").strip()
+    if u:
+        first = split_keys(u)[:1]
+        return first[0] if first else u
+    return shared_key or None
