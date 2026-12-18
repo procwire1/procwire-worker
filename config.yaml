@@ -40,6 +40,11 @@ ai_models:
     primary_model: claude-haiku-5-5
     fallback_model: claude-sonnet-5-5
 
+# Limits so that one user cannot hold up everybody else.
+max_feeds_per_user: 10        # only the first 10 feeds of a user are checked
+max_user_seconds: 900         # most time the AI may spend on one user in one run (the rest waits for the next run)
+max_fetch_seconds: 1200       # most time reading all feeds may take in one run
+
 feed_retry_wait_seconds: 10
 ai_retry_wait_seconds: 30
 

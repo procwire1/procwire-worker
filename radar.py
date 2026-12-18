@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from pathlib import Path
+from urllib.parse import urljoin
 
 import feedparser
 import requests
@@ -107,11 +108,36 @@ def save_seen(seen):
 
 
 # ---------- feeds ----------
+MAX_FEED_BYTES = 5_000_000
+
+
 def fetch_feed(feed):
-    r = requests.get(feed["rss_url"], headers={"User-Agent": UA}, timeout=30)
+    """Reads one feed. Only public web addresses are allowed: every address on the way (including redirects) is checked,
+    so a feed can never point the worker at an internal address. A feed bigger than 5 MB is cut off."""
+    import worker_common as wc                      # here, because worker_common itself imports radar
+    cur = feed["rss_url"]
+    for _ in range(6):
+        why = wc.public_url_error(cur)
+        if why:
+            raise RuntimeError(f"address not allowed: {why}")
+        r = requests.get(cur, headers={"User-Agent": UA}, timeout=30, allow_redirects=False, stream=True)
+        loc = r.headers.get("location") if r.status_code in wc.REDIRECTS else None
+        if not loc:
+            break
+        r.close()
+        cur = urljoin(cur, loc)
+    else:
+        raise RuntimeError("too many redirects")
     if r.status_code >= 400:
+        r.close()
         raise RuntimeError(f"status code {r.status_code}")
-    parsed = feedparser.parse(r.content)
+    body = b""
+    for part in r.iter_content(65536):
+        body += part
+        if len(body) > MAX_FEED_BYTES:
+            r.close()
+            raise RuntimeError("feed is too big (over 5 MB)")
+    parsed = feedparser.parse(body)
     if parsed.bozo and not parsed.entries:
         raise RuntimeError(f"not a valid feed: {parsed.bozo_exception}")
     posts = []
@@ -272,13 +298,18 @@ def score_post(post, cfg, api_key, gemini=call_gemini):
     return None, err
 
 
-def score_all(posts, cfg, api_key, gemini=call_gemini, log=None):
+def score_all(posts, cfg, api_key, gemini=call_gemini, log=None, deadline=None):
     """Score in small groups. Stop early if the AI keeps failing (quota/key problem).
     Returns (results, skipped) - skipped posts were never tried and can be retried next run."""
     size = max(1, int(cfg["ai"]["batch_size"]))
     delay = cfg["ai"]["batch_delay_seconds"]
     results, bad_groups = [], 0
     for i in range(0, len(posts), size):
+        if deadline and time.monotonic() > deadline:
+            print("  AI: time limit for this user reached; the rest waits for the next run.")
+            if log:
+                log("warn", "This run reached its time limit, so the remaining posts wait for the next run.")
+            return results, posts[i:]
         chunk = posts[i:i + size]
         print(f"  AI: scoring posts {i + 1}-{i + len(chunk)} of {len(posts)}")
         if log:

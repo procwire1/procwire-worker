@@ -245,14 +245,27 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
                json={"last_finished_at": iso(dt.datetime.now(dt.timezone.utc)), "last_summary": summary[:200], "cancel_requested_at": None})
         except Exception as ex:  # noqa: BLE001
             print(f"  user {uid[:8]} could not save run summary: {ex}")
+    max_feeds = int(base.get("max_feeds_per_user", 10))
+
+    def feed_lines(u):  # a user's feeds, at most max_feeds (the first ones)
+        return radar.parse_feed_lines(u["config"].get("rss_urls", []))[:max_feeds]
+    for u in users:
+        if len(radar.parse_feed_lines(u["config"].get("rss_urls", []))) > max_feeds:
+            logs[u["user_id"]]("warn", f"You have more than {max_feeds} feeds. Only the first {max_feeds} are checked; remove some to choose which.")
     # fetch every distinct feed once, even if many users watch it
     feeds, failed, watchers = {}, {}, {}
     for u in users:
-        for f in radar.parse_feed_lines(u["config"].get("rss_urls", [])):
+        for f in feed_lines(u):
             feeds.setdefault(f["rss_url"], None)
             watchers.setdefault(f["rss_url"], []).append(logs[u["user_id"]])
     short = lambda url: re.sub(r"^https?://(www\.)?", "", url)[:70]  # noqa: E731
+    fetch_deadline = time.monotonic() + int(base.get("max_fetch_seconds", 1200))
     for url in feeds:
+        if time.monotonic() > fetch_deadline:      # too many slow feeds: the rest wait for the next run
+            failed[url] = "skipped: reading feeds took too long this run"
+            for w in watchers[url]:
+                w("warn", f"Skipped feed {short(url)}: reading feeds took too long this run. It will be tried next run.")
+            continue
         for attempt in (1, 2):
             try:
                 feeds[url] = radar.fetch_feed({"rss_url": url, "feed_keywords": ""})
@@ -276,6 +289,7 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
     cap = int(base.get("max_posts_per_run", 10))
     for u in users:
         uid, c = u["user_id"], u["config"]
+        user_deadline = time.monotonic() + int(base.get("max_user_seconds", 900))   # this user's time for AI scoring
         chans = channels_of(u)
         where = " and ".join(CHANNEL_NAME[x] for x in chans)
         L = logs[uid]
@@ -318,7 +332,7 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
             stop_if_cancelled(uid)
             seen = {r["key"] for r in db("GET", f"seen?user_id=eq.{uid}&select=key&order=created_at.desc&limit=5000") or []}
             fresh, skipped_seen, skipped_kw, deferred, read, matched = [], [], [], [], 0, 0
-            for line in radar.parse_feed_lines(c.get("rss_urls", [])):
+            for line in feed_lines(u):
                 for p in feeds.get(line["rss_url"]) or []:
                     p = {**p, "feed_keywords": line["feed_keywords"], "feed": line["rss_url"]}
                     read += 1
@@ -360,7 +374,8 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
             for n, (prov, key) in enumerate(chain):
                 ai = {**base["ai"], "models": None, **(base.get("ai_models", {}).get(prov) or {})} if prov != "gemini" else base["ai"]
                 got, skipped = radar.score_all(pending, {**cfg, "ai": ai}, key, gemini if prov == "gemini" else radar.AI_CALLS[prov],
-                                               log=lambda lv, m: (stop_if_cancelled(uid), L(lv, m, None, lv == "info")))
+                                               log=lambda lv, m: (stop_if_cancelled(uid), L(lv, m, None, lv == "info")),
+                                               deadline=user_deadline)
                 scored += [x for x in got if x[1] is not None]
                 failed = [x for x in got if x[1] is None]
                 pending = [x[0] for x in failed] + list(skipped)
