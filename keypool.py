@@ -94,10 +94,10 @@ def snapshot():
         return out
 
 
-def problems():
-    """Short texts for the owner: shared keys that were rejected or ran out of quota in this run."""
+def problems(rejected=True, limit=True):
+    """Short texts for the owner: shared keys that were rejected or ran out of quota in this run. The owner can switch either kind off."""
     with _lock:
-        return sorted(set(_events.values()))
+        return sorted({t for k, t in _events.items() if (rejected and k.endswith("dead")) or (limit and "limit:" in k)})
 
 
 # ---------- what an error means ----------
