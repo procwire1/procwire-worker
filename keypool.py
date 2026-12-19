@@ -21,6 +21,10 @@ _sticky = {}      # (fingerprints, model) -> index of the key that worked last
 _gone = set()     # models Google no longer has (404): not tried again in this run
 _shared = set()   # fingerprints of the owner's shared keys (only these are reported to the owner)
 _events = {}      # fingerprint + kind -> text for the owner
+_slot = {}        # fingerprint -> position (1, 2, ...) of the owner's shared key in the list; keys are only ever shown by position
+_used = {}        # fingerprint -> successful calls in this run (shared keys only)
+_hits = {}        # fingerprint -> rate limit / quota hits in this run (shared keys only)
+_daily = {}       # fingerprint -> models that hit their daily quota in this run (shared keys only)
 
 
 class HttpError(RuntimeError):
@@ -55,7 +59,7 @@ def fingerprint(key):
 def reset():
     """Forget everything (tests, and the start of a program)."""
     with _lock:
-        for d in (_dead, _cool, _sticky, _events):
+        for d in (_dead, _cool, _sticky, _events, _slot, _used, _hits, _daily):
             d.clear()
         _gone.clear()
         _shared.clear()
@@ -64,7 +68,30 @@ def reset():
 def register_shared(keys):
     """Tell the pool which keys are the owner's shared ones, so only their problems are reported to the owner."""
     with _lock:
-        _shared.update(fingerprint(k) for k in split_keys(keys))
+        for n, k in enumerate(split_keys(keys), 1):
+            fp = fingerprint(k)
+            _shared.add(fp)
+            _slot[fp] = n
+
+
+def snapshot():
+    """One entry per shared key, by position, for the owner's admin page: {slot, fp, state, detail, used, hits}.
+    state: rejected, limited (daily quota reached), ok (worked in this run) or idle (not needed in this run).
+    fp is a short one-way hash that only tells the admin page that the key at this position was replaced; never the key."""
+    with _lock:
+        out = []
+        for fp, n in sorted(_slot.items(), key=lambda kv: kv[1]):
+            used, hits, daily = _used.get(fp, 0), _hits.get(fp, 0), sorted(_daily.get(fp, ()))
+            if fp in _dead:
+                state, detail = "rejected", "Rejected by Google (invalid, expired or disabled)"
+            elif daily:
+                state, detail = "limited", "Daily limit reached on " + ", ".join(daily)
+            elif used:
+                state, detail = "ok", (f"Rate limited {hits} time{'s' if hits != 1 else ''} in the last run" if hits else None)
+            else:
+                state, detail = "idle", None
+            out.append({"slot": n, "fp": fp, "state": state, "detail": detail, "used": used, "hits": hits})
+        return out
 
 
 def problems():
@@ -143,8 +170,12 @@ def record(model, key, exc, multi=True):
         elif kind in ("limit", "noaccess"):
             if multi:
                 _cool[(fp, model)] = time.monotonic() + secs
+            if kind == "limit" and fp in _shared:
+                _hits[fp] = _hits.get(fp, 0) + 1
             if secs >= LONG_COOLDOWN and kind == "limit":
                 _note(fp, "limit:" + model, f"A Gemini key reached its daily limit on {model}.")
+                if fp in _shared:
+                    _daily.setdefault(fp, set()).add(model)
     return kind
 
 
@@ -166,7 +197,12 @@ def run(models, keys, fn):
                 continue
             tried = True
             try:
-                return fn(model, key)
+                result = fn(model, key)
+                with _lock:
+                    fp = fingerprint(key)
+                    if fp in _shared:
+                        _used[fp] = _used.get(fp, 0) + 1
+                return result
             except Exception as e:  # noqa: BLE001
                 kind = record(model, key, e, multi)
                 last, status = e, _status(e)

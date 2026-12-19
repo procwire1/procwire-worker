@@ -42,7 +42,18 @@ def tell_owner(token, admin_chat, send=None):
         print(f"could not tell the owner: {type(ex).__name__}")
 
 
-def run_all(env, runners=None, base=None):
+def report_keys(report=None):
+    """Hand the state of the owner's shared Gemini keys (by position, never the key) to the database for the admin page."""
+    rows = keypool.snapshot()
+    if not rows:
+        return
+    try:
+        (report or (lambda r: worker.sb("POST", "rpc/worker_report_gemini", json={"p_rows": r})))(rows)
+    except Exception as ex:  # noqa: BLE001  reporting must never break the run
+        print(f"could not save the key status: {type(ex).__name__}")
+
+
+def run_all(env, runners=None, base=None, report=None):
     """Run the chosen automations. Returns the list of automations that failed."""
     only, auto = parse_env(env)
     token = env.get("TELEGRAM_BOT_TOKEN") or None
@@ -67,6 +78,7 @@ def run_all(env, runners=None, base=None):
             failed.append(name)
             print(f"{name} failed: {type(ex).__name__}: {worker.redact(ex)}")
     tell_owner(token, env.get("ADMIN_CHAT_ID"))
+    report_keys(report)
     return failed
 
 
