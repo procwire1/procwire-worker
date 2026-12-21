@@ -284,7 +284,7 @@ def models_of(ai):
 
 
 def score_post(post, cfg, api_key, gemini=call_gemini):
-    """First key: every model in turn (best first); when the last model failed too, the next key starts again from the first model.
+    """Best model first, on every key in turn; when it failed on every key, the next model is tried on every key.
     If everything failed, wait and do one more round."""
     ai, err = cfg["ai"], "unknown error"
     prompt = build_prompt(cfg["business_description"], post)

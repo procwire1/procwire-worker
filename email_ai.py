@@ -182,8 +182,8 @@ class AIClient:
         raise AIError(f"All {len(self.models)} models failed. Last error: {last}")
 
     def _call_with_keys(self, system: str, user: str) -> str:
-        """The owner's pool of Gemini keys: the first key tries every model in order; when the last model failed too,
-        the next key starts again from the first model."""
+        """The owner's pool of Gemini keys: the best model is tried on every key in turn; when it failed on every key,
+        the next model is tried on every key."""
         try:
             return keypool.run(self.models, self.keys, lambda model, key: self._call(model, system, user, key))
         except keypool.AllKeysFailed as e:

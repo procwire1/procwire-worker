@@ -1,5 +1,5 @@
-"""The owner's pool of Gemini keys. Order of use: the first key tries every model in the list (any error -> next model);
-when the last model failed too, the next key starts again from the first model. run(models, keys, fn) does this.
+"""The owner's pool of Gemini keys. Order of use: the best model is tried on every key in turn (any error -> next key);
+when that model failed on every key, the next model is tried on every key, and so on. run(models, keys, fn) does this.
 A rejected key (invalid, expired, disabled) is skipped for the rest of the run; with several keys a key/model that is rate limited
 rests for a short time (a daily quota: for the run). A model Google no longer has (404) is skipped for the run.
 Users bring ONE key per provider (key_for): only the owner's shared key can be a list.
@@ -180,20 +180,19 @@ def record(model, key, exc, multi=True):
 
 
 def run(models, keys, fn):
-    """Key by key, model by model: the first key tries every model in order (any error -> next model); when the last model
-    also failed, the next key starts again from the first model. fn(model, key) makes one request.
-    A rejected key skips its remaining models. Raises AllKeysFailed (with the last error) when nothing worked."""
+    """Model by model, key by key: the best model is tried on the first key, then on the second key, and so on; when it failed
+    on every key, the next model is tried on every key again. Any error moves to the next key (or the next model after the last key).
+    fn(model, key) makes one request. A rejected key is skipped everywhere for the rest of the run.
+    Raises AllKeysFailed (with the last error) when nothing worked."""
     ks = split_keys(keys) if isinstance(keys, str) else [k for k in (keys or []) if k]
     if not ks:
         ks = [str(keys).strip()] if isinstance(keys, str) and keys.strip() else [""]   # a short key is used as it is; no key: let the call report it
     models = [m for m in models if m]
     multi = len(ks) > 1
     last, status, tried = None, None, False
-    for n, key in enumerate(ks, 1):
-        if is_dead(key):
-            continue
-        for model in models:
-            if skip(model, key, multi):
+    for mi, model in enumerate(models, 1):
+        for key in ks:
+            if is_dead(key) or skip(model, key, multi):
                 continue
             tried = True
             try:
@@ -204,12 +203,10 @@ def run(models, keys, fn):
                         _used[fp] = _used.get(fp, 0) + 1
                 return result
             except Exception as e:  # noqa: BLE001
-                kind = record(model, key, e, multi)
+                record(model, key, e, multi)
                 last, status = e, _status(e)
-                if kind == "dead":
-                    break
-        if multi and n < len(ks):
-            print(f"  Gemini key #{n} of {len(ks)} failed on every model, trying key #{n + 1}")
+        if multi and mi < len(models):
+            print(f"  Gemini model #{mi} of {len(models)} failed on every key, trying model #{mi + 1}")
     all_dead = all(is_dead(k) for k in ks)
     if last is not None:
         raise AllKeysFailed(str(last)[:300],
