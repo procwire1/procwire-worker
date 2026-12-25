@@ -10,6 +10,7 @@ import uuid
 import requests
 
 import keypool
+import plans
 import radar
 
 URL = os.getenv("SUPABASE_URL", "").rstrip("/") + "/rest/v1"
@@ -213,7 +214,8 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
         users = [u for u in users if u["user_id"] == only_user]
     due, errors = [], []
     for u in users:
-        hours = u.get("interval_hours") or 3
+        u["plan"] = plans.status(db, u["user_id"])
+        hours = max(u.get("interval_hours") or 3, (u["plan"] or {}).get("min_hours", 1))
         cutoff = (now - dt.timedelta(seconds=MANUAL_GAP_SECONDS) if only_user
                   else now - dt.timedelta(hours=hours) + dt.timedelta(minutes=SLACK_MIN))
         try:
@@ -248,7 +250,7 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
     max_feeds = int(base.get("max_feeds_per_user", 10))
 
     def feed_lines(u):  # a user's feeds, at most max_feeds (the first ones)
-        return radar.parse_feed_lines(u["config"].get("rss_urls", []))[:max_feeds]
+        return radar.parse_feed_lines(u["config"].get("rss_urls", []))[:min(max_feeds, (u.get("plan") or {}).get("feed_limit", max_feeds))]
     for u in users:
         if len(radar.parse_feed_lines(u["config"].get("rss_urls", []))) > max_feeds:
             logs[u["user_id"]]("warn", f"You have more than {max_feeds} feeds. Only the first {max_feeds} are checked; remove some to choose which.")
@@ -370,6 +372,17 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
                 L("error", f"No AI key found for {name}, so nothing was checked. Connect Gemini, OpenAI or Anthropic in Settings > Integrations and turn it on.")
                 finish(uid, f"Failed: no {name} API key")
                 continue
+            st, shared = u.get("plan"), not u.get(KEY_COL["gemini"])
+            if st and shared and any(x == "gemini" for x, _ in chain):
+                left = plans.left(st, "ai")
+                if not left:
+                    chain = [(x, k) for x, k in chain if x != "gemini"]
+                    if not chain:
+                        L("warn", f"Your {st['ai_limit']} AI checks for this month are used up. They reset on {st['resets']}.")
+                        finish(uid, "Monthly AI limit used up")
+                        continue
+                elif chain[0][0] == "gemini":
+                    fresh = fresh[:left]
             scored, pending = [], fresh
             for n, (prov, key) in enumerate(chain):
                 ai = {**base["ai"], "models": None, **(base.get("ai_models", {}).get(prov) or {})} if prov != "gemini" else base["ai"]
@@ -377,6 +390,8 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
                                                log=lambda lv, m: (stop_if_cancelled(uid), L(lv, m, None, lv == "info")),
                                                deadline=user_deadline)
                 scored += [x for x in got if x[1] is not None]
+                if prov == "gemini" and shared:
+                    plans.add_ai(db, uid, len([x for x in got if x[1] is not None]))
                 failed = [x for x in got if x[1] is None]
                 pending = [x[0] for x in failed] + list(skipped)
                 if not pending:

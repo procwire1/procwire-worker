@@ -1,6 +1,7 @@
 """Email Reply Agent module (automation id 'email'). The user's agent (email_mailbox / email_ai / email_rules) running for every
 user who switched it on. Settings come from user_automations.config, the mailbox password and AI keys from user_secrets,
 what it did is saved in email_activity, and handled emails are remembered in email_seen (instead of data/log.csv and data/state.json)."""
+import plans
 import datetime as dt
 import re
 import smtplib
@@ -412,6 +413,14 @@ def _run_user(db, u, base, token, shared_key, send, manual, now, mailbox_factory
         L("error", f"Setup problem: {e}")
         wc.finish(db, uid, AUTO, f"Failed: {e}"[:200])
         return
+    st = plans.status(db, uid)
+    if st:
+        replies = plans.left(st, "reply")
+        if not replies:
+            L("warn", f"Your {st['reply_limit']} email replies for this month are used up. They reset on {st['resets']}.")
+            wc.finish(db, uid, AUTO, "Monthly reply limit used up")
+            return
+        cfg["max_emails_per_run"] = min(cfg["max_emails_per_run"], replies)
     summary = Summary(cfg["notify_on"], cfg["preview_chars"])
     counts = {}
     try:

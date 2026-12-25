@@ -1,6 +1,7 @@
 """Uptime Monitor module (automation id 'uptime'). Port of the user's single-user monitor to the multi-user platform.
 Per user: reads config {sites, interval_minutes, retries, retry_delay, timeout, alert_channels}, checks every site, stores what it
 measured (uptime_state / uptime_checks / uptime_incidents) and alerts when a site goes down and when it is back."""
+import plans
 import datetime as dt
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -122,7 +123,8 @@ def _run_user(db, u, token, send, get, cap, manual, now, sleep):
     L("info", "Run started (you asked for it)." if manual else "Run started (scheduled).")
     try:
         wc.stop_if_cancelled(db, uid, AUTO)
-        sites, problems = normalize_sites(config, cap)
+        st = plans.status(db, uid)
+        sites, problems = normalize_sites(config, min(cap, st["site_limit"]) if st else cap)
         for p in problems:
             L("warn", p)
         if not sites:
