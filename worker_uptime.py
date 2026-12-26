@@ -98,13 +98,17 @@ def run(base, token, db=worker.sb, send=wc.send_text, get=wc.safe_get, only_user
     users = [u for u in wc.load_users(db, AUTO) if not only_user or u["user_id"] == only_user]
     due, errors = [], []
     for u in users:
+        u["plan"] = plans.status(db, u["user_id"])
+        if not u["plan"]:  # not claimed, so the next run tries again
+            errors.append(f"{u['user_id'][:8]}: plan limits not read")
+            continue
         try:
-            if wc.claim(db, u["user_id"], AUTO, wc.cutoff_for(now, plans.minutes(u, plans.status(db, u["user_id"]), interval_minutes(u["config"])), only_user), now):
+            if wc.claim(db, u["user_id"], AUTO, wc.cutoff_for(now, plans.minutes(u, u["plan"], interval_minutes(u["config"])), only_user), now):
                 due.append(u)
         except Exception as ex:  # noqa: BLE001
             errors.append(f"{u['user_id'][:8]}: {ex}")
             print(f"  user {u['user_id'][:8]} schedule check failed: {ex}")
-    due = plans.pro_first(db, due)
+    due = plans.pro_first(due)
     print(f"uptime: {len(due)} user(s) to run now")
     for u in due:
         _run_user(db, u, token, send, get, cap, only_user, now, sleep)
@@ -124,7 +128,7 @@ def _run_user(db, u, token, send, get, cap, manual, now, sleep):
     L("info", "Run started (you asked for it)." if manual else "Run started (scheduled).")
     try:
         wc.stop_if_cancelled(db, uid, AUTO)
-        st = plans.status(db, uid)
+        st = u["plan"]
         if plans.blocked(st, AUTO):
             L("warn", plans.BLOCKED_TEXT)
             wc.finish(db, uid, AUTO, "Not in your plan")

@@ -159,6 +159,7 @@ class ChainAI:
     def __init__(self, cfg, chain, models, log=None, factory=AIClient):
         self.clients = [(p, factory(cfg, p, k, models.get(p))) for p, k in chain]
         self.active, self.log = 0, log or (lambda *a, **k: None)
+        self.calls, self.budget = {}, {}  # answers per provider, and the most each may give (none = no limit)
 
     @property
     def model(self):
@@ -168,6 +169,9 @@ class ChainAI:
         last = None
         for i in range(self.active, len(self.clients)):
             name, client = self.clients[i]
+            if self.calls.get(name, 0) >= self.budget.get(name, float("inf")):
+                last = "your monthly credits are used up"
+                continue
             try:
                 out = client.generate(inc, knowledge)
             except AIError as e:
@@ -177,6 +181,7 @@ class ChainAI:
                                  + (f". Trying {radar.AI_NAMES[nxt]}." if nxt else "."))
                 continue
             self.active = i
+            self.calls[name] = self.calls.get(name, 0) + 1
             return out
         raise AIError(f"No AI could answer. Last error: {last}")
 
@@ -373,14 +378,18 @@ def run(base, token, shared_key, db=worker.sb, send=wc.send_text, only_user=None
     users = [u for u in wc.load_users(db, AUTO) if not only_user or u["user_id"] == only_user]
     due, errors = [], []
     for u in users:
-        minutes = plans.minutes(u, plans.status(db, u["user_id"]))
+        u["plan"] = plans.status(db, u["user_id"])
+        if not u["plan"]:  # not claimed, so the next run tries again
+            errors.append(f"{u['user_id'][:8]}: plan limits not read")
+            continue
+        minutes = plans.minutes(u, u["plan"])
         try:
             if wc.claim(db, u["user_id"], AUTO, wc.cutoff_for(now, minutes, only_user), now):
                 due.append(u)
         except Exception as ex:  # noqa: BLE001
             errors.append(f"{u['user_id'][:8]}: {ex}")
             print(f"  user {u['user_id'][:8]} schedule check failed: {ex}")
-    due = plans.pro_first(db, due)
+    due = plans.pro_first(due)
     print(f"email: {len(due)} user(s) to run now")
     for u in due:
         _run_user(db, u, base, token, shared_key, send, only_user, now, mailbox_factory, ai_factory)
@@ -414,7 +423,7 @@ def _run_user(db, u, base, token, shared_key, send, manual, now, mailbox_factory
         L("error", f"Setup problem: {e}")
         wc.finish(db, uid, AUTO, f"Failed: {e}"[:200])
         return
-    st = plans.status(db, uid)
+    st = u["plan"]
     price, shared = plans.cost(st, AUTO), False
     if plans.blocked(st, AUTO):
         L("warn", plans.BLOCKED_TEXT)
@@ -427,11 +436,12 @@ def _run_user(db, u, base, token, shared_key, send, manual, now, mailbox_factory
             wc.finish(db, uid, AUTO, "Monthly reply limit used up")
             return
         cfg["max_emails_per_run"] = min(cfg["max_emails_per_run"], replies)
-        shared = bool(price) and not u.get(KEY_COL["gemini"]) and chain[0][0] == "gemini"
+        shared = bool(price) and not u.get(KEY_COL["gemini"]) and any(c[0] == "gemini" for c in chain)
         if shared:
             affordable = plans.left(st, "ai") // price
             if affordable:
-                cfg["max_emails_per_run"] = min(cfg["max_emails_per_run"], affordable)
+                if chain[0][0] == "gemini":
+                    cfg["max_emails_per_run"] = min(cfg["max_emails_per_run"], affordable)
             else:
                 chain, shared = [c for c in chain if c[0] != "gemini"], False
                 if not chain:
@@ -439,11 +449,13 @@ def _run_user(db, u, base, token, shared_key, send, manual, now, mailbox_factory
                     wc.finish(db, uid, AUTO, "Monthly credits used up")
                     return
     summary = Summary(cfg["notify_on"], cfg["preview_chars"])
-    counts = {}
+    counts, ai = {}, None
     try:
         wc.stop_if_cancelled(db, uid, AUTO)
         state = DbState(db, uid, now)
         ai = ai_factory(cfg, chain, models, L)
+        if shared:
+            ai.budget = {"gemini": affordable}  # most emails the shared key may read for this user
         limit, days = cfg["max_emails_per_run"], cfg["only_last_days"]
 
         def make_record(inc):
@@ -508,8 +520,8 @@ def _run_user(db, u, base, token, shared_key, send, manual, now, mailbox_factory
         L("error", f"Run failed: {msg}")
         summary.add_note("error", "The agent could not finish its run", msg)
         wc.finish(db, uid, AUTO, f"Failed: {msg}")
-    if shared:  # also after a cancel or a failure: the replies that were written are counted
-        plans.add_ai(db, uid, price * (counts.get("drafted", 0) + counts.get("replied", 0)))
+    if shared:  # also after a cancel or a failure: every email the shared AI read is counted, also skips and escalations
+        plans.add_ai(db, uid, price * getattr(ai, "calls", {}).get("gemini", 0))
     try:
         summary.flush(send, u, token, redact, L)
     except Exception as ex:  # noqa: BLE001

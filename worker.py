@@ -215,6 +215,9 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
     due, errors = [], []
     for u in users:
         u["plan"] = plans.status(db, u["user_id"])
+        if not u["plan"]:  # not claimed, so the next run tries again
+            errors.append(f"{u['user_id'][:8]}: plan limits not read")
+            continue
         minutes = plans.minutes(u, u["plan"])
         cutoff = (now - dt.timedelta(seconds=MANUAL_GAP_SECONDS) if only_user
                   else now - dt.timedelta(minutes=minutes) + dt.timedelta(minutes=SLACK_MIN))
@@ -392,14 +395,19 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
             scored, pending = [], fresh
             for n, (prov, key) in enumerate(chain):
                 ai = {**base["ai"], "models": None, **(base.get("ai_models", {}).get(prov) or {})} if prov != "gemini" else base["ai"]
-                got, skipped = radar.score_all(pending, {**cfg, "ai": ai}, key, gemini if prov == "gemini" else radar.AI_CALLS[prov],
+                batch, over = pending, []
+                if prov == "gemini" and shared and price:  # also when Gemini is only the backup: never past the credits
+                    n_left = plans.left(st, "ai") // price
+                    batch, over = pending[:n_left], pending[n_left:]
+                got, skipped = radar.score_all(batch, {**cfg, "ai": ai}, key, gemini if prov == "gemini" else radar.AI_CALLS[prov],
                                                log=lambda lv, m: (stop_if_cancelled(uid), L(lv, m, None, lv == "info")),
                                                deadline=user_deadline)
+                skipped = list(skipped) + over
                 scored += [x for x in got if x[1] is not None]
                 if prov == "gemini" and shared:
                     plans.add_ai(db, uid, price * len([x for x in got if x[1] is not None]))
                 failed = [x for x in got if x[1] is None]
-                pending = [x[0] for x in failed] + list(skipped)
+                pending = [x[0] for x in failed] + skipped
                 if not pending:
                     break
                 if n + 1 < len(chain):

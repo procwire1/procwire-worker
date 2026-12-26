@@ -1,13 +1,15 @@
-"""Plan limits. If they cannot be read (e.g. migration 023 not applied) nothing is limited."""
+"""Plan limits. If they cannot be read, the user is NOT run (never run anyone without limits); the next run tries again."""
 
 
 def status(db, uid):
-    try:
-        s = db("POST", "rpc/plan_status", {"p_user": uid})
-        return s if isinstance(s, dict) and "plan" in s else None
-    except Exception as ex:  # noqa: BLE001
-        print(f"plan limits not read: {type(ex).__name__}", flush=True)
-        return None
+    for _ in (1, 2):
+        try:
+            s = db("POST", "rpc/plan_status", json={"p_user": uid})
+            if isinstance(s, dict) and "plan" in s:
+                return s
+        except Exception as ex:  # noqa: BLE001
+            print(f"plan limits not read: {type(ex).__name__}", flush=True)
+    return None
 
 
 def left(s, kind):
@@ -17,7 +19,7 @@ def left(s, kind):
 def add_ai(db, uid, n):
     if n:
         try:
-            db("POST", "rpc/add_ai_usage", {"p_user": uid, "p_n": n})
+            db("POST", "rpc/add_ai_usage", json={"p_user": uid, "p_n": n})
         except Exception as ex:  # noqa: BLE001
             print(f"AI usage not saved: {type(ex).__name__}", flush=True)
 
@@ -41,6 +43,6 @@ def cost(s, automation):
 BLOCKED_TEXT = "Not run: this automation is Pro only, or you have more automations on than your plan allows. See Settings > Billing."
 
 
-def pro_first(db, users):
-    """Priority runs: Pro users go first, the others keep their order."""
-    return sorted(users, key=lambda u: (status(db, u["user_id"]) or {}).get("plan") != "pro")
+def pro_first(users):
+    """Priority runs: Pro users go first, the others keep their order. Each user carries its plan in u["plan"]."""
+    return sorted(users, key=lambda u: (u.get("plan") or {}).get("plan") != "pro")
