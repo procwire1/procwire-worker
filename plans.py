@@ -27,6 +27,12 @@ def blocked(s, automation):
     return bool(s) and automation in (s.get("blocked") or [])
 
 
+def minutes(user, s, wanted=None):
+    """Minutes between scheduled runs: what the user chose, never faster than the plan allows."""
+    wanted = wanted or user.get("interval_minutes") or (user.get("interval_hours") or 3) * 60
+    return max(int(wanted), int((s or {}).get("min_minutes", 0)))
+
+
 def cost(s, automation):
     """Credits one AI action of this automation costs (owner sets it in the admin site)."""
     return max(0, int((s or {}).get("cost", {}).get(automation, 1)))

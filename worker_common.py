@@ -77,7 +77,7 @@ class ModuleLog:
 
 # ---------- schedule bookkeeping ----------
 def load_users(db, automation_id):
-    ua = db("GET", f"user_automations?automation_id=eq.{automation_id}&enabled=eq.true&select=user_id,config,interval_hours") or []
+    ua = db("GET", f"user_automations?automation_id=eq.{automation_id}&enabled=eq.true&select=user_id,config,interval_hours,interval_minutes") or []
     if not ua:
         return []
     sec = worker.load_secrets(db, [u["user_id"] for u in ua])

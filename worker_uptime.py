@@ -99,7 +99,7 @@ def run(base, token, db=worker.sb, send=wc.send_text, get=wc.safe_get, only_user
     due, errors = [], []
     for u in users:
         try:
-            if wc.claim(db, u["user_id"], AUTO, wc.cutoff_for(now, interval_minutes(u["config"]), only_user), now):
+            if wc.claim(db, u["user_id"], AUTO, wc.cutoff_for(now, plans.minutes(u, plans.status(db, u["user_id"]), interval_minutes(u["config"])), only_user), now):
                 due.append(u)
         except Exception as ex:  # noqa: BLE001
             errors.append(f"{u['user_id'][:8]}: {ex}")

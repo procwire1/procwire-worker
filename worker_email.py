@@ -373,9 +373,9 @@ def run(base, token, shared_key, db=worker.sb, send=wc.send_text, only_user=None
     users = [u for u in wc.load_users(db, AUTO) if not only_user or u["user_id"] == only_user]
     due, errors = [], []
     for u in users:
-        hours = u.get("interval_hours") or 3
+        minutes = plans.minutes(u, plans.status(db, u["user_id"]))
         try:
-            if wc.claim(db, u["user_id"], AUTO, wc.cutoff_for(now, hours * 60, only_user), now):
+            if wc.claim(db, u["user_id"], AUTO, wc.cutoff_for(now, minutes, only_user), now):
                 due.append(u)
         except Exception as ex:  # noqa: BLE001
             errors.append(f"{u['user_id'][:8]}: {ex}")

@@ -142,7 +142,7 @@ def load_secrets(db, user_ids):
 
 
 def load_users(db):
-    ua = db("GET", "user_automations?automation_id=eq.radar&enabled=eq.true&select=user_id,config,interval_hours") or []
+    ua = db("GET", "user_automations?automation_id=eq.radar&enabled=eq.true&select=user_id,config,interval_hours,interval_minutes") or []
     if not ua:
         return []
     sec = load_secrets(db, [u["user_id"] for u in ua])
@@ -215,9 +215,9 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
     due, errors = [], []
     for u in users:
         u["plan"] = plans.status(db, u["user_id"])
-        hours = max(u.get("interval_hours") or 3, (u["plan"] or {}).get("min_hours", 1))
+        minutes = plans.minutes(u, u["plan"])
         cutoff = (now - dt.timedelta(seconds=MANUAL_GAP_SECONDS) if only_user
-                  else now - dt.timedelta(hours=hours) + dt.timedelta(minutes=SLACK_MIN))
+                  else now - dt.timedelta(minutes=minutes) + dt.timedelta(minutes=SLACK_MIN))
         try:
             if claim(db, u["user_id"], cutoff, now):
                 due.append(u)
