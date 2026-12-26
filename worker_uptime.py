@@ -124,6 +124,10 @@ def _run_user(db, u, token, send, get, cap, manual, now, sleep):
     try:
         wc.stop_if_cancelled(db, uid, AUTO)
         st = plans.status(db, uid)
+        if plans.blocked(st, AUTO):
+            L("warn", plans.BLOCKED_TEXT)
+            wc.finish(db, uid, AUTO, "Not in your plan")
+            return
         sites, problems = normalize_sites(config, min(cap, st["site_limit"]) if st else cap)
         for p in problems:
             L("warn", p)

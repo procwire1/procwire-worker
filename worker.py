@@ -365,6 +365,10 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
                 finish(uid, "No new posts")
                 continue
             L("info", f"{matched} new post(s) match your keywords." + (f" Checking the first {cap} now." if matched > cap else ""))
+            if plans.blocked(u.get("plan"), "radar"):
+                L("warn", plans.BLOCKED_TEXT)
+                finish(uid, "Not in your plan")
+                continue
             chain = [(x, keypool.key_for(u.get(KEY_COL[x]), shared_key if x == "gemini" else None)) for x in providers_of(u)]
             chain = [(x, k) for x, k in chain if k]
             if not chain:
@@ -373,13 +377,14 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
                 finish(uid, f"Failed: no {name} API key")
                 continue
             st, shared = u.get("plan"), not u.get(KEY_COL["gemini"])
-            if st and shared and any(x == "gemini" for x, _ in chain):
-                left = plans.left(st, "ai")
+            price = plans.cost(st, "radar")
+            if st and shared and price and any(x == "gemini" for x, _ in chain):
+                left = plans.left(st, "ai") // price
                 if not left:
                     chain = [(x, k) for x, k in chain if x != "gemini"]
                     if not chain:
-                        L("warn", f"Your {st['ai_limit']} AI checks for this month are used up. They reset on {st['resets']}.")
-                        finish(uid, "Monthly AI limit used up")
+                        L("warn", f"Your {st['ai_limit']} credits for this month are used up. They reset on {st['resets']}.")
+                        finish(uid, "Monthly credits used up")
                         continue
                 elif chain[0][0] == "gemini":
                     fresh = fresh[:left]
@@ -391,7 +396,7 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
                                                deadline=user_deadline)
                 scored += [x for x in got if x[1] is not None]
                 if prov == "gemini" and shared:
-                    plans.add_ai(db, uid, len([x for x in got if x[1] is not None]))
+                    plans.add_ai(db, uid, price * len([x for x in got if x[1] is not None]))
                 failed = [x for x in got if x[1] is None]
                 pending = [x[0] for x in failed] + list(skipped)
                 if not pending:

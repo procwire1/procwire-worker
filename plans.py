@@ -20,3 +20,16 @@ def add_ai(db, uid, n):
             db("POST", "rpc/add_ai_usage", {"p_user": uid, "p_n": n})
         except Exception as ex:  # noqa: BLE001
             print(f"AI usage not saved: {type(ex).__name__}", flush=True)
+
+
+def blocked(s, automation):
+    """True when the plan does not let this automation run (Pro only, or too many switched on)."""
+    return bool(s) and automation in (s.get("blocked") or [])
+
+
+def cost(s, automation):
+    """Credits one AI action of this automation costs (owner sets it in the admin site)."""
+    return max(0, int((s or {}).get("cost", {}).get(automation, 1)))
+
+
+BLOCKED_TEXT = "Not run: this automation is Pro only, or you have more automations on than your plan allows. See Settings > Billing."

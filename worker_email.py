@@ -414,6 +414,11 @@ def _run_user(db, u, base, token, shared_key, send, manual, now, mailbox_factory
         wc.finish(db, uid, AUTO, f"Failed: {e}"[:200])
         return
     st = plans.status(db, uid)
+    price, shared = plans.cost(st, AUTO), False
+    if plans.blocked(st, AUTO):
+        L("warn", plans.BLOCKED_TEXT)
+        wc.finish(db, uid, AUTO, "Not in your plan")
+        return
     if st:
         replies = plans.left(st, "reply")
         if not replies:
@@ -421,6 +426,17 @@ def _run_user(db, u, base, token, shared_key, send, manual, now, mailbox_factory
             wc.finish(db, uid, AUTO, "Monthly reply limit used up")
             return
         cfg["max_emails_per_run"] = min(cfg["max_emails_per_run"], replies)
+        shared = bool(price) and not u.get(KEY_COL["gemini"]) and chain[0][0] == "gemini"
+        if shared:
+            affordable = plans.left(st, "ai") // price
+            if affordable:
+                cfg["max_emails_per_run"] = min(cfg["max_emails_per_run"], affordable)
+            else:
+                chain, shared = [c for c in chain if c[0] != "gemini"], False
+                if not chain:
+                    L("warn", f"Your {st['ai_limit']} credits for this month are used up. They reset on {st['resets']}.")
+                    wc.finish(db, uid, AUTO, "Monthly credits used up")
+                    return
     summary = Summary(cfg["notify_on"], cfg["preview_chars"])
     counts = {}
     try:
@@ -491,6 +507,8 @@ def _run_user(db, u, base, token, shared_key, send, manual, now, mailbox_factory
         L("error", f"Run failed: {msg}")
         summary.add_note("error", "The agent could not finish its run", msg)
         wc.finish(db, uid, AUTO, f"Failed: {msg}")
+    if shared:  # also after a cancel or a failure: the replies that were written are counted
+        plans.add_ai(db, uid, price * (counts.get("drafted", 0) + counts.get("replied", 0)))
     try:
         summary.flush(send, u, token, redact, L)
     except Exception as ex:  # noqa: BLE001
