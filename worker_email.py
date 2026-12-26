@@ -170,7 +170,7 @@ class ChainAI:
         for i in range(self.active, len(self.clients)):
             name, client = self.clients[i]
             if self.calls.get(name, 0) >= self.budget.get(name, float("inf")):
-                last = "your monthly credits are used up"
+                last = "your daily credits are used up"
                 continue
             try:
                 out = client.generate(inc, knowledge)
@@ -432,8 +432,8 @@ def _run_user(db, u, base, token, shared_key, send, manual, now, mailbox_factory
     if st:
         replies = plans.left(st, "reply")
         if not replies:
-            L("warn", f"Your {st['reply_limit']} email replies for this month are used up. They reset on {st['resets']}.")
-            wc.finish(db, uid, AUTO, "Monthly reply limit used up")
+            L("warn", f"Your {st['reply_limit']} email replies for today are used up. They reset at 00:00 UTC.")
+            wc.finish(db, uid, AUTO, "Daily reply limit used up")
             return
         cfg["max_emails_per_run"] = min(cfg["max_emails_per_run"], replies)
         shared = bool(price) and not u.get(KEY_COL["gemini"]) and any(c[0] == "gemini" for c in chain)
@@ -445,8 +445,8 @@ def _run_user(db, u, base, token, shared_key, send, manual, now, mailbox_factory
             else:
                 chain, shared = [c for c in chain if c[0] != "gemini"], False
                 if not chain:
-                    L("warn", f"Your {st['ai_limit']} credits for this month are used up. They reset on {st['resets']}.")
-                    wc.finish(db, uid, AUTO, "Monthly credits used up")
+                    L("warn", f"Your {st['ai_limit']} credits for today are used up. They reset at 00:00 UTC.")
+                    wc.finish(db, uid, AUTO, "Daily credits used up")
                     return
     summary = Summary(cfg["notify_on"], cfg["preview_chars"])
     counts, ai = {}, None

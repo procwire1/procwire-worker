@@ -387,8 +387,8 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
                 if not left:
                     chain = [(x, k) for x, k in chain if x != "gemini"]
                     if not chain:
-                        L("warn", f"Your {st['ai_limit']} credits for this month are used up. They reset on {st['resets']}.")
-                        finish(uid, "Monthly credits used up")
+                        L("warn", f"Your {st['ai_limit']} credits for today are used up. They reset at 00:00 UTC.")
+                        finish(uid, "Daily credits used up")
                         continue
                 elif chain[0][0] == "gemini":
                     fresh = fresh[:left]
