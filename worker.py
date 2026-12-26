@@ -252,8 +252,9 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
     def feed_lines(u):  # a user's feeds, at most max_feeds (the first ones)
         return radar.parse_feed_lines(u["config"].get("rss_urls", []))[:min(max_feeds, (u.get("plan") or {}).get("feed_limit", max_feeds))]
     for u in users:
-        if len(radar.parse_feed_lines(u["config"].get("rss_urls", []))) > max_feeds:
-            logs[u["user_id"]]("warn", f"You have more than {max_feeds} feeds. Only the first {max_feeds} are checked; remove some to choose which.")
+        limit = min(max_feeds, (u.get("plan") or {}).get("feed_limit", max_feeds))
+        if len(radar.parse_feed_lines(u["config"].get("rss_urls", []))) > limit:
+            logs[u["user_id"]]("warn", f"You have more than {limit} feeds. Only the first {limit} are checked; remove some to choose which.")
     # fetch every distinct feed once, even if many users watch it
     feeds, failed, watchers = {}, {}, {}
     for u in users:
