@@ -380,6 +380,7 @@ def run(base, token, shared_key, db=worker.sb, send=wc.send_text, only_user=None
         except Exception as ex:  # noqa: BLE001
             errors.append(f"{u['user_id'][:8]}: {ex}")
             print(f"  user {u['user_id'][:8]} schedule check failed: {ex}")
+    due = plans.pro_first(db, due)
     print(f"email: {len(due)} user(s) to run now")
     for u in due:
         _run_user(db, u, base, token, shared_key, send, only_user, now, mailbox_factory, ai_factory)

@@ -33,3 +33,8 @@ def cost(s, automation):
 
 
 BLOCKED_TEXT = "Not run: this automation is Pro only, or you have more automations on than your plan allows. See Settings > Billing."
+
+
+def pro_first(db, users):
+    """Priority runs: Pro users go first, the others keep their order."""
+    return sorted(users, key=lambda u: (status(db, u["user_id"]) or {}).get("plan") != "pro")

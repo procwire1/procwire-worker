@@ -104,6 +104,7 @@ def run(base, token, db=worker.sb, send=wc.send_text, get=wc.safe_get, only_user
         except Exception as ex:  # noqa: BLE001
             errors.append(f"{u['user_id'][:8]}: {ex}")
             print(f"  user {u['user_id'][:8]} schedule check failed: {ex}")
+    due = plans.pro_first(db, due)
     print(f"uptime: {len(due)} user(s) to run now")
     for u in due:
         _run_user(db, u, token, send, get, cap, only_user, now, sleep)

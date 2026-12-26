@@ -224,7 +224,7 @@ def run(base, token, shared_key, db=sb, gemini=radar.call_gemini, send=radar.sen
         except Exception as ex:  # noqa: BLE001
             errors.append(f"{u['user_id'][:8]}: {ex}")
             print(f"  user {u['user_id'][:8]} schedule check failed: {ex}")
-    users = due
+    users = sorted(due, key=lambda u: (u.get("plan") or {}).get("plan") != "pro")  # priority runs: Pro first
     print(f"{len(users)} user(s) to run now")
     kind = "manual" if only_user else "scheduled"
     logs = {u["user_id"]: UserLog(db, u["user_id"], kind) for u in users}
