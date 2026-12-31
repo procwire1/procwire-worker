@@ -1,0 +1,113 @@
+import datetime as dt
+
+import pytest
+
+import worker_video as v
+from fakedb import FakeDB
+
+NOW = dt.datetime(2026, 12, 31, 12, 0, tzinfo=dt.timezone.utc)
+UID = "11111111-1111-1111-1111-111111111111"
+BASE = {"ai": {"models": ["m"]}}
+
+
+class DB(FakeDB):
+    def __init__(self, used=0, **tables):
+        super().__init__(**tables)
+        self.used = used
+
+    def __call__(self, method, path, headers=None, json=None, **kw):
+        if path == "rpc/video_quota_of":
+            return {"limit": 1, "used": self.used}
+        return super().__call__(method, path, headers=headers, json=json, **kw)
+
+
+def db_for(config, **kw):
+    return DB(user_automations=[{"user_id": UID, "automation_id": "video", "enabled": True, "config": config}],
+              user_secrets=[{"user_id": UID, "gemini_key": "k" * 20}], **kw)
+
+
+AI = lambda model, prompt, key: {"topic": "AI topic", "script": "Hello. World.", "terms": ["office, desk"], "caption": "c #a"}  # noqa: E731
+
+
+def go(db, tmp_path, only=UID, make=None):
+    stored = []
+
+    def fake_make(config, script, terms, job_id, check, progress):
+        d = tmp_path / job_id
+        d.mkdir()
+        f = d / "final-1.mp4"
+        f.write_bytes(b"x" * 100)
+        return str(f)
+
+    v.run(BASE, None, None, "mpt", db=db, only_user=only, now=NOW, make=make or fake_make,
+          store=lambda o, p: stored.append(o), ai=AI, send=lambda *a: ([], []))
+    return stored
+
+
+def summary(db):
+    return db.rows("automation_runs")[0]["last_summary"]
+
+
+def test_makes_a_video_from_the_next_unused_topic(tmp_path):
+    db = db_for({"topics": ["First", "Second"]}, video_jobs=[{"id": "a", "user_id": UID, "status": "deleted", "topic": "first"}])
+    stored = go(db, tmp_path)
+    job = db.rows("video_jobs")[-1]
+    assert job["status"] == "ready" and job["topic"] == "Second" and stored == [f"{UID}/{job['id']}.mp4"]
+    assert summary(db) == "Video ready" and any(n["title"] == "Video ready" for n in db.rows("notifications"))
+
+
+def test_daily_limit_stops_before_any_work(tmp_path):
+    db = db_for({"topics": ["A"]}, used=1)
+    assert go(db, tmp_path) == [] and summary(db) == "Daily video limit reached"
+
+
+def test_no_topic_without_ai_topics(tmp_path):
+    db = db_for({})
+    go(db, tmp_path)
+    assert summary(db) == "No new topic"
+
+
+def test_ai_picks_a_topic(tmp_path):
+    db = db_for({"ai_topics": True, "about": "shop"})
+    go(db, tmp_path)
+    assert db.rows("video_jobs")[0]["topic"] == "AI topic"
+
+
+def test_scheduled_run_skips_manual_only_users(tmp_path):
+    db = db_for({"topics": ["A"], "schedule": "off"})
+    assert go(db, tmp_path, only=None) == []
+    db = db_for({"topics": ["A"], "schedule": "daily"})
+    assert len(go(db, tmp_path, only=None)) == 1
+
+
+def test_a_failed_render_is_recorded(tmp_path):
+    def boom(*a):
+        raise RuntimeError("no clips found")
+    db = db_for({"topics": ["A"]})
+    go(db, tmp_path, make=boom)
+    assert db.rows("video_jobs")[0]["status"] == "failed" and summary(db).startswith("Failed: no clips")
+
+
+def test_renderer_gets_no_secrets():
+    env = v.clean_env({"PATH": "/bin", "SUPABASE_SERVICE_KEY": "s", "TELEGRAM_BOT_TOKEN": "t", "GEMINI_API_KEY": "g"})
+    assert set(env) == {"PATH", "PYTHONUNBUFFERED"}
+
+
+@pytest.mark.parametrize("bad", ["--stop-at=script", "; rm -rf /", None, 7])
+def test_user_values_cannot_add_arguments(bad):
+    cmd = v.command({"aspect": bad, "voice": bad, "font": bad, "text_color": bad, "music": bad, "font_size": bad}, "s", ["a"], "id")
+    assert str(bad) not in cmd
+
+
+def test_errors_are_cleaned_for_the_log():
+    out = "12:00 | ERROR | x - failed for key=PIXKEY at /home/runner/work/a/b/file.py"
+    msg = v.why_it_failed(out, ("PIXKEY",))
+    assert "PIXKEY" not in msg and "/home/runner" not in msg
+
+
+def test_cleanup_keeps_the_newest_three():
+    rows = [{"id": str(i), "user_id": UID, "status": "ready", "topic": "t", "file_path": f"{i}.mp4",
+             "created_at": f"2026-12-31T0{9 - i}:00:00Z"} for i in range(5)]
+    db, gone = DB(video_jobs=rows), []
+    v.cleanup(db, NOW, remove_files=gone.extend)
+    assert gone == ["3.mp4", "4.mp4"]

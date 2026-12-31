@@ -1,0 +1,46 @@
+name: Video Maker
+on:
+  workflow_dispatch:
+    inputs:
+      user_id:
+        description: "Run only this user (set by the dashboard Run now button). Empty = all users who are due."
+        required: false
+        default: ""
+concurrency:
+  group: procwire-video-${{ inputs.user_id || 'scheduled' }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: procwire2/MoneyPrinterTurbo
+          ref: bcd9bdb78fa761ffbdb95edc864330a5a577e914   # pinned: update on purpose only
+          path: mpt
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -q -r requirements.txt uv==0.13.15
+          cd mpt && uv sync --frozen
+      - name: Run Video Maker
+        env:
+          PYTHONUNBUFFERED: "1"
+          MPT_DIR: ${{ github.workspace }}/mpt
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
+          ONLY_USER_ID: ${{ inputs.user_id }}
+        run: python worker_video.py
