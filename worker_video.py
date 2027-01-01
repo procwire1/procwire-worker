@@ -69,13 +69,33 @@ def lines(value, limit=200):
 
 # ---------- the reference app ----------
 # Pixabay: filmed footage only. Pixabay and Coverr have very little tall footage, so wide clips are cropped into 9:16.
+# Blurred background: when PW_BLUR is set, "contain" fills the empty area with a blurred, darker copy of the clip.
+BLUR_OLD = """    return video_effects.OpaqueCompositeVideoClip(
+        [resized_clip], size=(target_width, target_height)
+    ).with_duration(clip.duration)
+"""
+BLUR_NEW = """    layers = [resized_clip]
+    if os.environ.get("PW_BLUR") == "1":  # procwire: blurred copy of the clip instead of black bars
+        from PIL import ImageFilter
+
+        def blurred(frame):
+            small = ImageOps.fit(Image.fromarray(frame[:, :, :3]), (target_width // 8, target_height // 8))
+            small = small.filter(ImageFilter.GaussianBlur(4)).point(lambda v: v * 3 // 5)
+            return np.array(small.resize((target_width, target_height), Image.BILINEAR))
+
+        layers.insert(0, clip.image_transform(blurred))
+    return video_effects.OpaqueCompositeVideoClip(
+        layers, size=(target_width, target_height)
+    ).with_duration(clip.duration)
+"""
 PATCHES = {
-    "pixabay.py": (
+    "app/services/video.py": ((BLUR_OLD, BLUR_NEW),),
+    "app/providers/material/pixabay.py": (
         ('"video_type": "all"', '"video_type": "film"'),
         ("orientation_matches = aspect == VideoAspect.square or (",
          "orientation_matches = aspect == VideoAspect.square or (aspect == VideoAspect.portrait and h >= 1440 and w >= h) or ("),
     ),
-    "coverr.py": (
+    "app/providers/material/coverr.py": (
         ('params["filter"] = "is_vertical:true"', 'pass  # tall footage is rare: wide clips are cropped'),
         ("if aspect != VideoAspect.square and not _matches_video_aspect(",
          "if aspect == VideoAspect.landscape and not _matches_video_aspect("),
@@ -85,7 +105,7 @@ PATCHES = {
 
 def prepare_engine(mpt_dir):
     for name, patches in PATCHES.items():
-        path = os.path.join(mpt_dir, "app/providers/material", name)
+        path = os.path.join(mpt_dir, name)
         src = open(path, encoding="utf-8").read()
         for old, new in patches:
             if new in src:
@@ -132,7 +152,7 @@ def command(config, script, terms, job_id):
            "--video-terms=" + ",".join(terms),
            "--video-source", pick(c.get("_source"), SOURCES, "pixabay"),
            "--video-aspect", pick(c.get("aspect"), ASPECTS, "9:16"),
-           "--video-fit-mode", pick(c.get("fit"), ("cover", "contain"), "cover"),
+           "--video-fit-mode", "cover" if c.get("fit") == "cover" else "contain",
            "--video-concat-mode", pick(c.get("order"), ("random", "sequential"), "random"),
            "--video-transition-mode", pick(c.get("transition"), TRANSITIONS, "none"),
            "--video-clip-duration", str(int(num(c.get("clip_seconds"), 5, 2, 10))),
@@ -182,7 +202,10 @@ def render(mpt_dir, config, script, terms, job_id, check_cancel, progress, env=N
            popen=subprocess.Popen, sleep=time.sleep, timeout=RENDER_TIMEOUT, hide=()):
     """Run cli.py and return the MP4 path. check_cancel() raises to stop; progress(minutes) keeps the Logs page alive."""
     with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as out:
-        p = popen(command(config, script, terms, job_id), cwd=mpt_dir, env=clean_env(env or os.environ),
+        child = clean_env(env or os.environ)
+        if config.get("fit", "blur") not in ("cover", "contain"):
+            child["PW_BLUR"] = "1"
+        p = popen(command(config, script, terms, job_id), cwd=mpt_dir, env=child,
                   stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
         started, last_note = time.monotonic(), 0
         try:
