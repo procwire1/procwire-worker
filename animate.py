@@ -2,7 +2,7 @@
 
 Gemini plans scenes (layouts, icons, stick figures, short labels). Every line of narration is voiced on its own, so a drawing
 appears at the exact moment its sentence starts. Layers are rasterised once in a headless browser (JavaScript off, network
-blocked), animated with Pillow and encoded by ffmpeg. Portrait 1080x1920 only.
+blocked), animated with Pillow and encoded by ffmpeg. Shapes 9:16, 16:9 and 1:1. The music is composed here (no licences).
 Needs: playwright (chromium), Pillow, edge-tts, and PW_ASSETS = a folder whose node_modules holds @tabler/icons and
 @fontsource/patrick-hand (see video.yml)."""
 import asyncio
@@ -13,12 +13,25 @@ import math
 import os
 import re
 import subprocess
+import wave
+from array import array
 
-W, H, FPS = 1080, 1920, 30
+FPS = 30
+# Where things go for each shape: canvas, white card (x, y, w, h), title box (y, h), drawing area (x, y, w, h), subtitle line.
+BOXES = {
+    "9:16": {"size": (1080, 1920), "card": (50, 150, 980, 1440), "head": (200, 220), "body": (110, 470, 860, 1080), "sub": 1760},
+    "16:9": {"size": (1920, 1080), "card": (160, 30, 1600, 870), "head": (60, 180), "body": (220, 270, 1480, 610), "sub": 1010},
+    "1:1": {"size": (1080, 1080), "card": (30, 25, 1020, 880), "head": (50, 190), "body": (70, 265, 940, 620), "sub": 1010},
+}
 INK, GREEN, RED, GREY, PAPER = "#1d1f21", "#1f7a3a", "#c0271d", "#8b8f94", "#fbfaf7"
 TONES = {"good": GREEN, "bad": RED}
-LAYOUTS = ("statement", "steps", "checklist", "compare")
-MAX_SCENES, MAX_ITEMS = 10, {"statement": 1, "steps": 4, "checklist": 5, "compare": 2}
+LAYOUTS = ("statement", "steps", "checklist", "compare", "pitch", "terminal")
+MAX_SCENES, MAX_ITEMS = 10, {"statement": 1, "steps": 4, "checklist": 5, "compare": 2, "pitch": 4, "terminal": 5}
+MUSIC = ("calm", "upbeat")
+# Football: fixed spots as (across, towards the opponent's goal), so the AI only chooses which move to show.
+SPOTS = {"you": (0.5, 0.45), "left": (0.14, 0.68), "right": (0.86, 0.68), "back": (0.5, 0.16), "front": (0.5, 0.83)}
+OPPONENTS = ((0.32, 0.57), (0.68, 0.57))
+MOVES = ("pass_left", "pass_right", "pass_back", "pass_forward", "dribble", "run", "press", "scan", "space", "shoot")
 GAP_LINE, GAP_SCENE, TAIL = 0.15, 0.4, 0.8
 
 # Names from the Tabler icon set (MIT). The AI picks from this list; anything else becomes "point".
@@ -69,7 +82,8 @@ def scenes_from(raw):
                           "icon": it.get("icon") if it.get("icon") in ICONS else "point",
                           "pose": it.get("pose") if it.get("pose") in POSES else "",
                           "mood": it.get("mood") if it.get("mood") in MOUTHS else "ok",
-                          "bubble": clip(it.get("bubble"), 24), "tone": it.get("tone") if it.get("tone") in TONES else "plain"})
+                          "bubble": clip(it.get("bubble"), 24), "tone": it.get("tone") if it.get("tone") in TONES else "plain",
+                          "move": it.get("move") if it.get("move") in MOVES else "scan", "code": clip(it.get("code"), 34)})
         scene = {"layout": layout, "kicker": clip(sc.get("kicker"), 28), "heading": clip(sc.get("heading"), 36),
                  "say": clip(sc.get("say"), 400), "items": items}
         if scene["say"] or any(i["say"] for i in items):
@@ -154,69 +168,241 @@ def _figure(icons_dir, it, x, y, r, colour):
     return _circle(x, y, r, PAPER, colour, 7) + _icon(icons_dir, it["icon"], x, y, r * 1.25, colour)
 
 
-def header_svg(scene):
-    kicker, _ = _text(540, 262, scene["kicker"].upper(), 54, 820, INK, max_lines=1)
-    heading, _ = _text(540, 350 if scene["kicker"] else 310, scene["heading"].upper(), 80, 820, GREEN, max_lines=1 if scene["kicker"] else 2)
-    return f'<rect x="100" y="200" width="880" height="220" rx="20" fill="none" stroke="{INK}" stroke-width="7"/>' + kicker + heading
+def header_svg(scene, box=BOXES["9:16"]):
+    cx, cy, cw, _ = box["card"]
+    y, h = box["head"]
+    mid, width = cx + cw / 2, cw - 160
+    kicker, _ = _text(mid, y + h * 0.28, scene["kicker"].upper(), min(54, h * 0.27), width, INK, max_lines=1)
+    heading, _ = _text(mid, y + h * (0.68 if scene["kicker"] else 0.5), scene["heading"].upper(), min(80, h * 0.4), width, GREEN,
+                       max_lines=1 if scene["kicker"] else 2)
+    return f'<rect x="{cx + 50}" y="{y}" width="{cw - 100}" height="{h}" rx="20" fill="none" stroke="{INK}" stroke-width="7"/>' + kicker + heading
 
 
-def item_svg(icons_dir, scene, i):
-    it, layout, n = scene["items"][i], scene["layout"], len(scene["items"])
-    colour = TONES.get(it["tone"], INK)
-    if layout == "statement":
-        g = _figure(icons_dir, it, 540, 800, 220, colour)
-        g += _text(540, 1180, it["label"].upper(), 110, 860, colour)[0] + _text(540, 1370, it["sub"], 60, 840, GREY)[0]
-    elif layout == "compare":
-        x = 310 if i == 0 else 770
-        colour = TONES.get(it["tone"], RED if i == 0 else GREEN)
-        mark = (_line([(x - 16, 504), (x + 16, 536)], colour, 10) + _line([(x + 16, 504), (x - 16, 536)], colour, 10)) if colour == RED \
-            else _line([(x - 18, 520), (x - 4, 535), (x + 20, 506)], colour, 10)
-        g = _circle(x, 520, 44, PAPER, colour, 8) + mark + _figure(icons_dir, it, x, 810, 150, colour)
-        g += _text(x, 1100, it["label"].upper(), 66, 400, colour, max_lines=3)[0] + _text(x, 1320, it["sub"], 48, 390, GREY, max_lines=3)[0]
-        if i == 1:
-            g += _line([(540, 480), (540, 1480)], GREY, 5, "18 18")
-    else:
-        step = 1060 / n
-        y = int(490 + step * i + step / 2)
-        r = int(min(112, step * 0.36))
-        x = 270
-        g = _figure(icons_dir, it, x, y, r, colour)
-        if layout == "checklist":
-            g += _circle(x + r, y + r - 14, 30, PAPER, colour if it["tone"] != "plain" else GREEN, 7)
-            mark = colour if it["tone"] != "plain" else GREEN
-            g += (_line([(x + r - 11, y + r - 25), (x + r + 11, y + r - 3)], mark, 8) + _line([(x + r + 11, y + r - 25), (x + r - 11, y + r - 3)], mark, 8)) \
-                if it["tone"] == "bad" else _line([(x + r - 13, y + r - 14), (x + r - 3, y + r - 4), (x + r + 14, y + r - 24)], mark, 8)
-        elif i < n - 1:
-            g += _arrow(x, y + r + 16, int(y + step - r - 16))
-        left = x + r + 50
-        width = 960 - left
-        if it["bubble"]:
-            g += f'<rect x="{left}" y="{y - 112}" width="{width - 40}" height="84" rx="36" fill="{PAPER}" stroke="{colour}" stroke-width="6"/>'
-            g += _text(left + (width - 40) / 2, y - 70, it["bubble"], 44, width - 90, colour, max_lines=1)[0]
-            g += _text(left, y + 22, it["label"].upper(), 56, width, colour, "start", 1)[0] + _text(left, y + 82, it["sub"], 40, width, GREY, "start", 1)[0]
-        else:
-            g += _text(left, y - (34 if it["sub"] else 0), it["label"].upper(), 76, width, colour, "start")[0]
-            g += _text(left, y + 64, it["sub"], 52, width, GREY, "start")[0]
+def _badge(x, y, r, bad, c):
+    d = r * 0.4
+    mark = (_line([(x - d, y - d), (x + d, y + d)], c, 9) + _line([(x + d, y - d), (x - d, y + d)], c, 9)) if bad \
+        else _line([(x - d, y), (x - d * 0.2, y + d * 0.8), (x + d, y - d * 0.7)], c, 9)
+    return _circle(x, y, r, PAPER, c, 7) + mark
+
+
+def _statement(icons_dir, it, box, colour):
+    bx, by, bw, bh = box["body"]
+    if bw > bh * 1.3:                                   # wide: drawing on the left, words on the right
+        r = min(bh * 0.4, bw * 0.17)
+        g = _figure(icons_dir, it, bx + bw * 0.24, by + bh * 0.5, r, colour)
+        x, width = bx + bw * 0.7, bw * 0.52
+        return g + _text(x, by + bh * 0.4, it["label"].upper(), 96, width, colour)[0] + _text(x, by + bh * 0.68, it["sub"], 54, width, GREY)[0]
+    g = _figure(icons_dir, it, bx + bw / 2, by + bh * 0.31, bh * 0.2, colour)
+    return g + _text(bx + bw / 2, by + bh * 0.66, it["label"].upper(), 110, bw, colour)[0] \
+        + _text(bx + bw / 2, by + bh * 0.84, it["sub"], 60, bw - 20, GREY)[0]
+
+
+def _compare(icons_dir, it, i, box, colour):
+    bx, by, bw, bh = box["body"]
+    x, width = bx + bw * (0.25 if i == 0 else 0.75), bw * 0.46
+    r = min(bh * 0.17, width * 0.35)
+    g = _badge(x, by + 44, 40, colour == RED, colour) + _figure(icons_dir, it, x, by + bh * 0.38, r, colour)
+    g += _text(x, by + bh * 0.68, it["label"].upper(), 66, width, colour, max_lines=2)[0]
+    g += _text(x, by + bh * 0.86, it["sub"], 46, width, GREY, max_lines=2)[0]
+    if i == 1:
+        g += _line([(bx + bw / 2, by + 10), (bx + bw / 2, by + bh - 10)], GREY, 5, "18 18")
     return g
 
 
-def background_svg():
-    grid = "".join(f'<path d="M{i},0 V{H}"/>' for i in range(0, W + 1, 108)) + "".join(f'<path d="M0,{i} H{W}"/>' for i in range(0, H + 1, 108))
-    return (f'<rect width="{W}" height="{H}" fill="#26282b"/><g stroke="#3c4045" stroke-width="3">{grid}</g>'
-            f'<rect x="50" y="150" width="980" height="1440" rx="22" fill="{PAPER}"/>')
+def _columns(icons_dir, scene, i, box, colour):
+    """Steps side by side, for wide and square videos."""
+    it, n = scene["items"][i], len(scene["items"])
+    bx, by, bw, bh = box["body"]
+    col = bw / n
+    x, r = bx + col * (i + 0.5), min(col * 0.3, bh * 0.2)
+    y = by + bh * 0.38
+    g = _figure(icons_dir, it, x, y, r, colour)
+    if it["bubble"]:
+        g += f'<rect x="{x - col * 0.46}" y="{by}" width="{col * 0.92}" height="70" rx="32" fill="{PAPER}" stroke="{colour}" stroke-width="6"/>'
+        g += _text(x, by + 35, it["bubble"], 38, col * 0.82, colour, max_lines=1)[0]
+    g += _text(x, by + bh * 0.70, it["label"].upper(), 60, col - 30, colour)[0] + _text(x, by + bh * 0.88, it["sub"], 40, col - 30, GREY)[0]
+    if i < n - 1 and n < 4:
+        a, b = x + col * 0.36, x + col * 0.64
+        g += _line([(a, y), (b, y)], w=9) + _line([(b - 20, y - 16), (b, y), (b - 20, y + 16)], w=9)
+    return g
 
 
-def word_svg(word, colour, size):
-    rows, size = wrap(word.upper(), size, 980, 1)
-    return (f'<text x="540" y="1760" font-size="{size}" text-anchor="middle" fill="{colour}" stroke="#000" stroke-width="12" '
+def _rows(icons_dir, scene, i, box, colour):
+    """Steps or a checklist, one under the other."""
+    it, layout, n = scene["items"][i], scene["layout"], len(scene["items"])
+    bx, by, bw, bh = box["body"]
+    step = bh / n
+    y, r = int(by + step * (i + 0.5)), int(min(112, step * 0.36))
+    k = min(1.0, step / 170)                            # smaller text when the rows are tight
+    x = int(bx + max(r, 80) + (bw - 860) * 0.25 + 40)
+    g = _figure(icons_dir, it, x, y, r, colour)
+    if layout == "checklist":
+        g += _badge(x + r, y + r - 12 * k, max(20, 30 * k), it["tone"] == "bad", colour if it["tone"] != "plain" else GREEN)
+    elif i < n - 1:
+        g += _arrow(x, y + r + 12, int(y + step - r - 12))
+    left = x + r + 50
+    width = bx + bw - left - 10
+    if it["bubble"] and step >= 230:
+        g += f'<rect x="{left}" y="{y - 112}" width="{width - 40}" height="84" rx="36" fill="{PAPER}" stroke="{colour}" stroke-width="6"/>'
+        g += _text(left + (width - 40) / 2, y - 70, it["bubble"], 44, width - 90, colour, max_lines=1)[0]
+        g += _text(left, y + 22, it["label"].upper(), 56, width, colour, "start", 1)[0] + _text(left, y + 82, it["sub"], 40, width, GREY, "start", 1)[0]
+    else:
+        size, small = max(40, 76 * k), max(30, 52 * k)
+        g += _text(left, y - (size * 0.45 if it["sub"] else 0), it["label"].upper(), size, width, colour, "start", 1)[0]
+        g += _text(left, y + small * 1.1, it["sub"], small, width, GREY, "start", 1)[0]
+    return g
+
+
+# ---------- football pitch ----------
+def _pitch_area(box):
+    """(x, y, w, h, upright): the grass, with room under it for one caption."""
+    bx, by, bw, bh = box["body"]
+    upright = bh >= bw
+    w = min(bw, 780 if upright else 1100)
+    h = bh - (190 if upright else 110)
+    return bx + (bw - w) / 2, by, w, h, upright
+
+
+def _spot(area, across, forward):
+    x, y, w, h, upright = area
+    if upright:
+        return round(x + across * w), round(y + (1 - forward) * h)
+    return round(x + forward * w), round(y + across * h)
+
+
+def _move_arrow(a, b, c="#ffd60a", dash="", short=52):
+    length = math.dist(a, b) or 1
+    ux, uy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
+    a2 = (round(a[0] + ux * short), round(a[1] + uy * short))
+    b2 = (round(b[0] - ux * short), round(b[1] - uy * short))
+    angle = math.atan2(uy, ux)
+    head = [(round(b2[0] - 30 * math.cos(angle + d)), round(b2[1] - 30 * math.sin(angle + d))) for d in (0.55, -0.55)]
+    return _line([a2, b2], c, 11, dash) + _line([head[0], b2, head[1]], c, 11)
+
+
+def pitch_base(box):
+    area = _pitch_area(box)
+    x, y, w, h, upright = area
+    stripes = "".join(f'<rect x="{x}" y="{y + i * h / 4}" width="{w}" height="{h / 8}" fill="#46995a"/>' for i in range(4))
+
+    def rect(a, f, a2, f2):
+        p, q = _spot(area, a, f), _spot(area, a2, f2)
+        return f'<rect x="{min(p[0], q[0])}" y="{min(p[1], q[1])}" width="{abs(q[0] - p[0])}" height="{abs(q[1] - p[1])}"/>'
+    half = _line([_spot(area, 0.03, 0.5), _spot(area, 0.97, 0.5)], "#fff", 5)
+    cx, cy = _spot(area, 0.5, 0.5)
+    g = f'<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="#3d8b4f"/>' + stripes + half
+    g += (f'<g stroke="#fff" stroke-width="5" fill="none">{rect(0.03, 0.02, 0.97, 0.98)}{rect(0.28, 0.02, 0.72, 0.14)}'
+          f'{rect(0.28, 0.86, 0.72, 0.98)}<circle cx="{cx}" cy="{cy}" r="{round(min(w, h) * 0.11)}"/></g>')
+    for name, (a, f) in SPOTS.items():
+        px, py = _spot(area, a, f)
+        g += _circle(px, py, 40, "#1d4ed8" if name != "you" else "#0b2a7a", "#ffd60a" if name == "you" else "#fff", 8)
+        if name == "you":
+            g += _text(px, py, "YOU", 30, 90, "#fff", max_lines=1)[0]
+    for a, f in OPPONENTS:
+        g += _circle(*_spot(area, a, f), 40, RED, "#fff", 8)
+    bx, by = _spot(area, 0.56, 0.42)
+    return g + _circle(bx, by, 17, "#fff", INK, 5)
+
+
+def pitch_move(box, move):
+    area = _pitch_area(box)
+    you = _spot(area, *SPOTS["you"])
+    target = {"pass_left": "left", "pass_right": "right", "pass_back": "back", "pass_forward": "front"}.get(move)
+    if target:
+        return _move_arrow(you, _spot(area, *SPOTS[target]))
+    if move == "dribble":
+        return _move_arrow(you, _spot(area, 0.5, 0.68), "#fff", "24 18")
+    if move == "run":
+        return _move_arrow(_spot(area, *SPOTS["left"]), _spot(area, 0.24, 0.94), "#fff", "24 18")
+    if move == "press":
+        return "".join(_move_arrow(_spot(area, *o), you, "#ff5a4d") for o in OPPONENTS)
+    if move == "scan":
+        return "".join(_line([you, _spot(area, *SPOTS[n])], "#fff", 5, "6 20") for n in ("left", "right", "back", "front"))
+    if move == "space":
+        x, y = _spot(area, 0.8, 0.42)
+        return f'<circle cx="{x}" cy="{y}" r="86" fill="#ffd60a" fill-opacity="0.45"/>' + _text(x, y, "SPACE", 42, 170, INK, max_lines=1)[0]
+    return _move_arrow(_spot(area, *SPOTS["front"]), _spot(area, 0.5, 1.02), "#ffd60a", "", 30)
+
+
+def _caption(box, it, colour, top):
+    bx, by, bw, bh = box["body"]
+    room = by + bh - top
+    if room < 150 or not it["sub"]:
+        joined = it["label"].upper() + (f" - {it['sub']}" if it["sub"] else "")
+        return _text(bx + bw / 2, top + room / 2, joined, 54, bw, colour, max_lines=1)[0]
+    return _text(bx + bw / 2, top + room * 0.35, it["label"].upper(), 66, bw, colour, max_lines=1)[0] \
+        + _text(bx + bw / 2, top + room * 0.75, it["sub"], 44, bw, GREY, max_lines=1)[0]
+
+
+# ---------- computer screen ----------
+def _screen_area(box):
+    bx, by, bw, bh = box["body"]
+    w = min(bw, 1200)
+    return bx + (bw - w) / 2, by, w, bh * (0.72 if bh >= bw else 0.78)
+
+
+def screen_base(box):
+    x, y, w, h = _screen_area(box)
+    dots = "".join(_circle(x + 36 + i * 34, y + 32, 10, c, c, 1) for i, c in enumerate((RED, "#f4c542", GREEN)))
+    return f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="20" fill="#17191c"/>' + dots
+
+
+def screen_line(box, i, n, it):
+    x, y, w, h = _screen_area(box)
+    row = min(96, (h - 90) / max(1, n))
+    colour = {"good": "#6ee7a0", "bad": "#ff7b72"}.get(it["tone"], "#fff")
+    value = "> " + (it["code"] or it["label"])
+    return _text(x + 40, y + 80 + row * (i + 0.5), value, min(52, row * 0.7), w - 70, colour, "start", 1)[0]
+
+
+# ---------- one scene ----------
+def base_svg(scene, box):
+    """What is on the card as soon as the scene starts."""
+    extra = pitch_base(box) if scene["layout"] == "pitch" else screen_base(box) if scene["layout"] == "terminal" else ""
+    return header_svg(scene, box) + extra
+
+
+def item_svg(icons_dir, scene, i, box=BOXES["9:16"]):
+    """(drawing that stays, caption that is replaced by the next item's caption or "")."""
+    it, layout = scene["items"][i], scene["layout"]
+    colour = TONES.get(it["tone"], INK)
+    bx, by, bw, bh = box["body"]
+    if layout == "statement":
+        return _statement(icons_dir, it, box, colour), ""
+    if layout == "compare":
+        return _compare(icons_dir, it, i, box, TONES.get(it["tone"], RED if i == 0 else GREEN)), ""
+    if layout == "pitch":
+        area = _pitch_area(box)
+        return pitch_move(box, it["move"]), _caption(box, it, colour, area[1] + area[3])
+    if layout == "terminal":
+        _, y, _, h = _screen_area(box)
+        return screen_line(box, i, len(scene["items"]), it), _caption(box, it, colour, y + h)
+    if layout == "steps" and bw > bh * 1.3:
+        return _columns(icons_dir, scene, i, box, colour), ""
+    return _rows(icons_dir, scene, i, box, colour), ""
+
+
+def background_svg(box=BOXES["9:16"]):
+    w, h = box["size"]
+    grid = "".join(f'<path d="M{i},0 V{h}"/>' for i in range(0, w + 1, 108)) + "".join(f'<path d="M0,{i} H{w}"/>' for i in range(0, h + 1, 108))
+    cx, cy, cw, ch = box["card"]
+    return (f'<rect width="{w}" height="{h}" fill="#26282b"/><g stroke="#3c4045" stroke-width="3">{grid}</g>'
+            f'<rect x="{cx}" y="{cy}" width="{cw}" height="{ch}" rx="22" fill="{PAPER}"/>')
+
+
+def word_svg(word, colour, size, box=BOXES["9:16"]):
+    w = box["size"][0]
+    rows, size = wrap(word.upper(), size, w - 100, 1)
+    return (f'<text x="{w / 2}" y="{box["sub"]}" font-size="{size}" text-anchor="middle" fill="{colour}" stroke="#000" stroke-width="12" '
             f'stroke-linejoin="round" paint-order="stroke">{html.escape(rows[0] if rows else "")}</text>')
 
 
 class Painter:
     """SVG -> transparent PIL layer cropped to what was drawn: (image, x, y)."""
 
-    def __init__(self, assets):
+    def __init__(self, assets, size=(1080, 1920)):
         from playwright.sync_api import sync_playwright
+        self.size = size
         mods = os.path.join(assets, "node_modules")
         self.icons = os.path.join(mods, "@tabler", "icons", "icons", "outline")
         with open(os.path.join(mods, "@fontsource", "patrick-hand", "files", "patrick-hand-latin-400-normal.woff2"), "rb") as f:
@@ -227,13 +413,13 @@ class Painter:
         # the browser gets none of the app's secrets
         clean = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR", "PLAYWRIGHT_BROWSERS_PATH") if os.environ.get(k)}
         self.browser = self.play.chromium.launch(env=clean)
-        context = self.browser.new_context(viewport={"width": W, "height": H}, java_script_enabled=False)
+        context = self.browser.new_context(viewport={"width": size[0], "height": size[1]}, java_script_enabled=False)
         context.route("**/*", lambda route: route.abort() if route.request.url.startswith("http") else route.continue_())
         self.page = context.new_page()
 
     def layer(self, body):
         from PIL import Image
-        self.page.set_content(f'{self.style}<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}">{body}</svg>')
+        self.page.set_content(f'{self.style}<svg xmlns="http://www.w3.org/2000/svg" width="{self.size[0]}" height="{self.size[1]}">{body}</svg>')
         image = Image.open(io.BytesIO(self.page.screenshot(omit_background=True))).convert("RGBA")
         box = image.getchannel("A").getbbox() or (0, 0, 1, 1)
         return image.crop(box), box[0], box[1]
@@ -301,6 +487,52 @@ def voice_track(parts, folder, voice, rate, speak, check):
     return joined, starts, words, t
 
 
+# ---------- music (composed here, so there is nothing to license) ----------
+def _tone(buf, rate, at, length, freq, volume, attack, harmonics=((1, 1.0), (2, 0.25))):
+    start, n = int(at * rate), int(length * rate)
+    for i in range(n):
+        t = i / rate
+        env = min(1.0, t / attack) * min(1.0, (length - t) / (length * 0.45))
+        v = sum(a * math.sin(2 * math.pi * freq * h * t) for h, a in harmonics)
+        buf[(start + i) % len(buf)] += v * env * volume
+
+
+def music_loop(path, mood, rate=22050):
+    """A four-chord loop (C, A minor, F, G) as a WAV file."""
+    chords = ((261.6, 329.6, 392.0), (220.0, 261.6, 329.6), (174.6, 220.0, 261.6), (196.0, 246.9, 293.7))
+    bar = 2.2 if mood == "upbeat" else 3.6
+    buf = [0.0] * int(bar * len(chords) * rate)
+    for c, notes in enumerate(chords):
+        at = c * bar
+        for f in notes:
+            _tone(buf, rate, at, bar * 1.15, f, 0.07 if mood == "calm" else 0.04, bar * 0.3, ((1, 1.0),))
+        _tone(buf, rate, at, bar, notes[0] / 2, 0.14, 0.05)
+        beats = 8 if mood == "upbeat" else 4
+        for k in range(beats):
+            _tone(buf, rate, at + k * bar / beats, bar / beats * 1.3, notes[(0, 1, 2, 1)[k % 4]] * 2, 0.09, 0.008)
+        if mood == "upbeat":
+            for k in range(4):                          # a soft low drum on every beat
+                start, n = int((at + k * bar / 4) * rate), int(0.12 * rate)
+                for i in range(n):
+                    t = i / rate
+                    buf[(start + i) % len(buf)] += 0.3 * math.sin(2 * math.pi * (90 - 300 * t) * t) * (1 - i / n) ** 2
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(array("h", (int(max(-1.0, min(1.0, v)) * 30000) for v in buf)).tobytes())
+
+
+def add_music(voice, folder, mood, volume, total):
+    loop, mixed = os.path.join(folder, "loop.wav"), os.path.join(folder, "mixed.wav")
+    music_loop(loop, mood)
+    graph = (f"[1:a]volume={volume:.2f},afade=t=out:st={max(0.0, total - 1.5):.2f}:d=1.5[m];"
+             "[0:a][m]amix=inputs=2:duration=first:normalize=0[a]")
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", voice, "-stream_loop", "-1", "-i", loop, "-filter_complex", graph,
+                    "-map", "[a]", "-ar", "44100", "-ac", "2", mixed], check=True, timeout=300)
+    return mixed
+
+
 # ---------- animation ----------
 def _pop(age, length=0.32):
     """0..1 progress with a small overshoot."""
@@ -342,7 +574,7 @@ def timeline(parts, starts, total, scenes):
 
 
 def render(scenes, out_path, assets, voice="en-US-AriaNeural", rate="+0%", subtitles=True, colour="#ffd60a", size=130,
-           speak=edge_speak, check=lambda: None, progress=lambda minutes: None):
+           speak=edge_speak, check=lambda: None, progress=lambda minutes: None, aspect="9:16", music="none", music_volume=0.2):
     """Draw and voice the scenes into out_path (MP4). check() raises to stop."""
     import time
     parts = segments(scenes)
@@ -353,24 +585,36 @@ def render(scenes, out_path, assets, voice="en-US-AriaNeural", rate="+0%", subti
     if total > 200:
         raise RuntimeError("the script is too long for an animated video; choose a shorter length")
     plan = timeline(parts, starts, total, scenes)
-    painter = Painter(assets)
+    if music in MUSIC:
+        audio = add_music(audio, folder, music, music_volume, total)
+    box = BOXES.get(aspect, BOXES["9:16"])
+    width, height = box["size"]
+    if height < 1920:
+        size = min(size, 120)                           # less room under the card
+    painter = Painter(assets, box["size"])
     try:
-        background = painter.layer(background_svg())[0].convert("RGB")
-        headers = {n: painter.layer(header_svg(scenes[n])) for n in plan}
-        items = {(n, i): painter.layer(item_svg(painter.icons, scenes[n], i)) for n in plan for i in range(len(scenes[n]["items"]))}
+        background = painter.layer(background_svg(box))[0].convert("RGB")
+        headers = {n: painter.layer(base_svg(scenes[n], box)) for n in plan}
+        items, captions = {}, {}
+        for n in plan:
+            for i in range(len(scenes[n]["items"])):
+                drawing, caption = item_svg(painter.icons, scenes[n], i, box)
+                items[(n, i)] = painter.layer(drawing)
+                if caption:
+                    captions[(n, i)] = painter.layer(caption)
         cache, shown_words = {}, []
         if subtitles:
             for i, (a, b, word) in enumerate(words):
                 key = word.upper()
                 if key not in cache:
-                    cache[key] = painter.layer(word_svg(word, colour, size))
+                    cache[key] = painter.layer(word_svg(word, colour, size, box))
                 nxt = words[i + 1][0] if i + 1 < len(words) else total
                 shown_words.append((a, min(max(b, nxt), b + 0.6), cache[key]))
     finally:
         painter.close()
 
     encoder = subprocess.Popen(
-        ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
+        ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(FPS), "-i", "-",
          "-i", audio, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-maxrate", "3M", "-bufsize", "6M", "-pix_fmt", "yuv420p",
          "-c:a", "aac", "-b:a", "160k", "-shortest", "-movflags", "+faststart", out_path], stdin=subprocess.PIPE)
     began, noted, w = time.monotonic(), 0, 0
@@ -388,10 +632,23 @@ def render(scenes, out_path, assets, voice="en-US-AriaNeural", rate="+0%", subti
             canvas = background.copy()
             scale, alpha = _pop(t - begin)
             _stamp(canvas, headers[n], scale, alpha)
+            layout, current = scenes[n]["layout"], None
             for i, at in appear.items():
-                if t >= at:
-                    scale, alpha = _pop(t - at)
-                    _stamp(canvas, items[(n, i)], scale, alpha, round(5 * math.sin((t - at) * 2.4)) if t - at > 0.32 else 0)
+                if t < at or (layout == "pitch" and any(at < later <= t for later in appear.values())):
+                    continue                            # the pitch shows only the move being talked about
+                current, age = i, t - at
+                if layout == "terminal":                # typed from left to right
+                    image, x, y = items[(n, i)]
+                    shown = max(1, round(image.width * min(1.0, age / 0.7)))
+                    _stamp(canvas, (image.crop((0, 0, shown, image.height)), x, y))
+                elif layout == "pitch":
+                    _stamp(canvas, items[(n, i)], 1.0, min(1.0, age / 0.35))
+                else:
+                    scale, alpha = _pop(age)
+                    _stamp(canvas, items[(n, i)], scale, alpha, round(5 * math.sin(age * 2.4)) if age > 0.32 else 0)
+            if (n, current) in captions:
+                scale, alpha = _pop(t - appear[current])
+                _stamp(canvas, captions[(n, current)], scale, alpha)
             while w < len(shown_words) and shown_words[w][1] <= t:
                 w += 1
             if w < len(shown_words) and shown_words[w][0] <= t:

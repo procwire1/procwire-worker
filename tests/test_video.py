@@ -182,7 +182,7 @@ def test_animated_video_needs_no_stock_key(tmp_path):
     v.run(BASE, None, None, "mpt", db=db, only_user=UID, now=NOW, make=make, store=lambda o, p: None,
           ai=lambda m, p, k: SCENES, send=lambda *x: ([], []))
     job = db.rows("video_jobs")[0]
-    assert job["status"] == "ready" and job["aspect"] == "9:16" and seen["script"] == "Lead in. One. Two." and len(seen["scenes"]) == 1
+    assert job["status"] == "ready" and job["aspect"] == "16:9" and seen["script"] == "Lead in. One. Two." and len(seen["scenes"]) == 1
 
 
 def test_animation_settings_reach_the_renderer(tmp_path):
@@ -195,3 +195,22 @@ def test_animation_settings_reach_the_renderer(tmp_path):
     v.animate_video({"_scenes": [], "voice": "en-GB-RyanNeural-Male", "voice_rate": 1.1, "text_color": "red", "font_size": 75},
                     "id", lambda: None, lambda m: None, assets="x", draw=draw)
     assert got["voice"] == "en-GB-RyanNeural" and got["rate"] == "+10%" and got["colour"] == "#ffd60a" and got["size"] == 150
+
+
+def test_every_layout_draws_in_every_shape(tmp_path):
+    for name in ("point", "user"):
+        (tmp_path / f"{name}.svg").write_text('<svg xmlns="x" viewBox="0 0 24 24"><path d="M0 0h1"/></svg>')
+    item = {"say": "s", "label": "<b>", "sub": "x", "code": "scan <it>", "move": "press", "pose": "calm"}
+    for layout in a.LAYOUTS:
+        scene = a.scenes_from([{"layout": layout, "heading": "H", "say": "x", "items": [item] * 5}])[0]
+        assert len(scene["items"]) == a.MAX_ITEMS[layout]
+        for box in a.BOXES.values():
+            drawn = a.base_svg(scene, box) + "".join("".join(a.item_svg(str(tmp_path), scene, i, box)) for i in range(len(scene["items"])))
+            assert "<b>" not in drawn and "<it>" not in drawn
+    for move in a.MOVES:
+        assert a.pitch_move(a.BOXES["16:9"], move)
+
+
+def test_music_is_composed_here(tmp_path):
+    a.music_loop(str(tmp_path / "m.wav"), "upbeat", rate=2000)
+    assert (tmp_path / "m.wav").stat().st_size > 10000

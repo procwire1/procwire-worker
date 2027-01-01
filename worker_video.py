@@ -375,7 +375,8 @@ SCENE_SCHEMA = {"type": "OBJECT", "required": ["topic", "caption", "scenes"], "p
     "topic": _S, "caption": _S, "scenes": {"type": "ARRAY", "items": {"type": "OBJECT", "required": ["layout", "heading", "say", "items"], "properties": {
         "layout": {"type": "STRING", "enum": list(animate.LAYOUTS)}, "kicker": _S, "heading": _S, "say": _S,
         "items": {"type": "ARRAY", "items": {"type": "OBJECT", "required": ["say", "label"], "properties": {
-            "say": _S, "label": _S, "sub": _S, "icon": _S, "pose": _S, "mood": _S, "bubble": _S, "tone": _S}}}}}}}}
+            "say": _S, "label": _S, "sub": _S, "icon": _S, "pose": _S, "mood": _S, "bubble": _S, "tone": _S,
+            "move": {"type": "STRING", "enum": list(animate.MOVES)}, "code": _S}}}}}}}}
 
 
 def build_scene_prompt(config, topic, own_script, leads, done):
@@ -394,6 +395,11 @@ def build_scene_prompt(config, topic, own_script, leads, done):
         "- steps: a process or order, 2 to 4 items\n"
         "- compare: wrong way then right way, exactly 2 items with tone 'bad' then 'good'\n"
         "- checklist: tips or checks, 3 to 5 items\n"
+        "- pitch: ONLY for football: a top-down pitch with 'YOU' in midfield, 2 to 4 items, each with a 'move' that shows what the "
+        "sentence says (pass_left, pass_right, pass_back, pass_forward, dribble, run, press = opponents close in, scan = look "
+        "around, space = the free area, shoot)\n"
+        "- terminal: ONLY for computers, software or cyber security: a screen, 2 to 5 items, each with a 'code' line of at most 34 "
+        "characters that illustrates the sentence. Lines are made-up examples: never a working attack command, password or real address\n"
         "Each item is one spoken sentence ('say') plus its drawing: 'label' (1 to 3 words), optional 'sub' (under 6 words), and "
         "either 'pose' (a person: stand, worried, calm, talk, cheer, walk; with 'mood' happy, sad or ok) or 'icon'. Use a person "
         "when someone is doing or feeling something, an icon for a thing. 'bubble' is an optional few words the person says, only "
@@ -426,6 +432,8 @@ def animate_video(config, job_id, check_cancel, progress, assets=None, draw=anim
                     voice=voice, rate=f"{round((num(config.get('voice_rate'), 1.0, 0.8, 1.5) - 1) * 100):+d}%",
                     subtitles=config.get("subtitles", True) is not False, colour=color if HEX.fullmatch(color) else "#ffd60a",
                     size=int(num(num(config.get("font_size"), 60, 30, 100) * 2, 120, 80, 170)),
+                    aspect=pick(config.get("aspect"), ASPECTS, "9:16"), music=pick(config.get("anim_music"), animate.MUSIC + ("none",), "calm"),
+                    music_volume=num(config.get("music_volume"), 0.2, 0.0, 1.0) * 1.3,
                     check=check_cancel, progress=progress)
     except BaseException:
         shutil.rmtree(folder, ignore_errors=True)
@@ -569,7 +577,7 @@ def _run_user(db, u, base, token, shared_key, manual, make, store, ai, send, sto
         check()
 
         job_id = str(uuid.uuid4())
-        aspect = "9:16" if animated else pick(config.get("aspect"), ASPECTS, "9:16")
+        aspect = pick(config.get("aspect"), ASPECTS, "9:16")
         db("POST", "video_jobs", headers={"Prefer": "return=minimal"},
            json=[{"id": job_id, "user_id": uid, "status": "rendering", "kind": "manual" if manual else "scheduled", "topic": plan["topic"],
                   "title": plan["topic"][:120], "script": plan["script"], "caption": plan["caption"], "aspect": aspect}])
