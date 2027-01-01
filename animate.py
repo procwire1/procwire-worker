@@ -71,17 +71,20 @@ HINTS = (("eye watch look see observ scan notic", "eye"), ("listen hear voice vo
          ("safe protect secur guard trust", "shield-check"), ("password lock private", "lock"), ("check verify confirm correct", "circle-check"),
          ("avoid stop never mistake wrong", "ban"), ("warn danger risk careful", "alert-triangle"), ("search find discover decode secret hidden signal clue", "search"),
          ("write note plan list", "clipboard-check"), ("phone mobile app", "device-mobile"), ("computer laptop online", "device-laptop"),
-         ("idea tip insight master", "bulb"), ("win success best achiev", "trophy"), ("start launch begin", "rocket"), ("step habit practice repeat", "repeat"))
+         ("idea tip insight master", "bulb"), ("win success best achiev", "trophy"), ("start launch begin", "rocket"),
+         ("automat robot bot", "robot"), ("task todo chore checklist", "list-check"), ("report invoice document file", "file-text"),
+         ("minute second quick fast slow", "clock"), ("week month year monday", "calendar"), ("build setup tool fix maintain broke break", "tools"),
+         ("chang updat", "refresh"), ("sign warning", "alert-triangle"), ("sales chart data numbers", "chart-bar"), ("email inbox", "mail"), ("rare rarely seldom occasional", "hourglass"), ("step habit practice repeat", "repeat"))
 
 
-def pick_icon(*words):
+def pick_icon(*words, default="bulb"):
     """The first hint matching a word: the label before the other text, its last word first."""
     for value in words:
         for word in reversed(re.findall(r"[a-z]+", str(value or "").lower())):      # the noun usually comes last
             for starts, icon in HINTS:
                 if any(word == s or (len(s) > 3 and word.startswith(s)) for s in starts.split()):
                     return icon
-    return "bulb"
+    return default
 
 
 # ---------- scenes ----------
@@ -107,7 +110,9 @@ def scenes_from(raw):
                           "pose": it.get("pose") if it.get("pose") in POSES else "",
                           "mood": it.get("mood") if it.get("mood") in MOUTHS else "ok",
                           "bubble": clip(it.get("bubble"), 24), "tone": it.get("tone") if it.get("tone") in TONES else "plain",
-                          "move": it.get("move") if it.get("move") in MOVES else "scan", "code": clip(it.get("code"), 34)})
+                          "move": it.get("move") if it.get("move") in MOVES else "scan", "code": clip(it.get("code"), 34),
+                          "cues": [(clip(c.get("word"), 30), c["icon"]) for c in (it.get("cues") if isinstance(it.get("cues"), list) else [])[:8]
+                                   if isinstance(c, dict) and c.get("icon") in ICONS and c.get("icon") != "point"]})
         scene = {"layout": layout, "kicker": clip(sc.get("kicker"), 28), "heading": clip(sc.get("heading"), 36),
                  "say": clip(sc.get("say"), 400), "items": items}
         if scene["say"] or any(i["say"] for i in items):
@@ -379,6 +384,126 @@ def screen_line(box, i, n, it):
     return _text(x + 40, y + 80 + row * (i + 0.5), value, min(52, row * 0.7), w - 70, colour, "start", 1)[0]
 
 
+# ---------- beats: one picture for every few spoken words ----------
+OWN_LAYOUTS = ("pitch", "terminal")      # these already draw what each sentence says
+WEAK = {"a", "an", "the", "to", "of", "and", "or", "is", "in", "on", "for", "with", "your", "you", "it", "that", "if", "but"}
+
+
+def phrases(line, most=5):
+    """The line cut into short runs of its own words, at punctuation first."""
+    out, now = [], []
+    for token in line.split():
+        now.append(token)
+        stop = token[-1] in ".,;:!?\u2014" and len(now) >= 2
+        if stop or (len(now) >= most and token.lower() not in WEAK) or len(now) >= most + 2:
+            out.append(now)
+            now = []
+    if now:
+        if len(now) == 1 and out and out[-1][-1][-1] not in ".!?":
+            out[-1] += now
+        else:
+            out.append(now)
+    return out
+
+
+def token_times(tokens, heard, begin, end):
+    """When each written word starts, from the voice's own word times. Words it does not report are spread evenly."""
+    def plain(s):
+        return re.sub(r"\W+", "", s.lower())
+    times, at = [None] * len(tokens), 0
+    for i, token in enumerate(tokens):
+        for j in range(at, min(at + 4, len(heard))):
+            a, b = plain(token), plain(heard[j][2])
+            if a and b and (a.startswith(b) or b.startswith(a)):
+                times[i], at = heard[j][0], j + 1
+                break
+    last, k = begin, 0
+    while k < len(times):
+        if times[k] is None:
+            m = k
+            while m < len(times) and times[m] is None:
+                m += 1
+            upto = times[m] if m < len(times) else end
+            for n in range(k, m):
+                times[n] = last + (upto - last) * (n - k + (1 if k else 0)) / (m - k + 1)
+            k = m
+        else:
+            last = times[k]
+            k += 1
+    return times
+
+
+def beats(scenes, parts, starts, words, total):
+    """[{at, scene, item, words, times, icon, colour, chip, pose}] for every layout that has no drawing of its own."""
+    out, used = [], ""
+    for k, ((n, i, line), begin) in enumerate(zip(parts, starts)):
+        scene = scenes[n]
+        if scene["layout"] in OWN_LAYOUTS:
+            continue
+        end = starts[k + 1] if k + 1 < len(starts) else total
+        it = scene["items"][i] if i is not None else None
+        colour = TONES.get(it["tone"], INK) if it else INK
+        if it and scene["layout"] == "compare" and it["tone"] == "plain":
+            colour = RED if i == 0 else GREEN
+        groups = phrases(line)
+        times = token_times(line.split(), [w for w in words if begin - 0.01 <= w[0] < end], begin, end)
+        done = 0
+        for g, group in enumerate(groups):
+            said = {re.sub(r"\W+", "", w.lower()) for w in group}
+            cued = next((icon for word, icon in (it["cues"] if it else []) if re.sub(r"\W+", "", word.lower()) in said), None)
+            icon = cued or pick_icon(" ".join(group), default=None) or (it["icon"] if it else pick_icon(scene["heading"]))
+            if not cued and icon == used:      # never the same picture twice in a row
+                icon = next((x for x in ((it["icon"] if it else "bulb"), "point", "hand-finger", "bulb") if x != used and x != "point"), "bulb")
+            used = icon
+            out.append({"at": begin if g == 0 else times[done], "scene": n, "item": i, "words": group,
+                        "times": times[done:done + len(group)], "icon": icon, "colour": colour,
+                        "chip": (it["label"] if it else scene["kicker"]).upper(),
+                        "pose": it["pose"] if it and g == 0 else "", "mood": it["mood"] if it else "ok"})
+            done += len(group)
+    return out
+
+
+def beat_picture(icons_dir, beat, box):
+    """The big drawing of one beat, with its small title above."""
+    bx, by, bw, bh = box["body"]
+    wide = bw > bh * 1.3
+    x, y = bx + bw * (0.24 if wide else 0.5), by + bh * (0.55 if wide else 0.37)
+    r = min(bh * (0.34 if wide else 0.24), bw * 0.3)
+    colour = beat["colour"]
+    g = "".join(_line([(round(x + math.cos(a) * r * 1.18), round(y + math.sin(a) * r * 1.18)),
+                       (round(x + math.cos(a) * r * 1.34), round(y + math.sin(a) * r * 1.34))], colour, 9)
+                for a in (math.pi * k / 4 + math.pi / 8 for k in range(8)))
+    it = {"pose": beat["pose"], "icon": beat["icon"], "mood": beat["mood"]}
+    return g + _figure(icons_dir, it, x, y, r, colour)
+
+
+def beat_chip(beat, box):
+    bx, by, bw, bh = box["body"]
+    if not beat["chip"]:
+        return ""
+    text, _ = _text(bx + bw / 2, by + 34, beat["chip"], 48, bw - 80, PAPER, max_lines=1)
+    w = min(bw, len(beat["chip"]) * 26 + 90)
+    return f'<rect x="{bx + (bw - w) / 2}" y="{by}" width="{w}" height="72" rx="36" fill="{beat["colour"]}"/>' + text
+
+
+def beat_words(beat, lit, box):
+    """The words being spoken, large, with word number `lit` highlighted."""
+    bx, by, bw, bh = box["body"]
+    wide = bw > bh * 1.3
+    x, y, width = bx + bw * (0.72 if wide else 0.5), by + bh * (0.55 if wide else 0.81), bw * (0.52 if wide else 1.0)
+    rows, size = wrap(" ".join(beat["words"]).upper(), 92, width - 20, 3)
+    top = y - (len(rows) - 1) * size * 0.55 + size * 0.35
+    out, n = "", 0
+    for r, row in enumerate(rows):
+        spans = []
+        for word in row.split():
+            fill = (RED if beat["colour"] == RED else GREEN) if n == lit else INK
+            spans.append(f'<tspan fill="{fill}">{html.escape(word)}</tspan>')
+            n += 1
+        out += f'<text x="{x}" y="{top + r * size * 1.1:.0f}" font-size="{size}" text-anchor="middle">{" ".join(spans)}</text>'
+    return out
+
+
 # ---------- one scene ----------
 def base_svg(scene, box):
     """What is on the card as soon as the scene starts."""
@@ -622,8 +747,11 @@ def render(scenes, out_path, assets, voice="en-US-AriaNeural", rate="+0%", subti
         background = painter.layer(background_svg(box))[0].convert("RGB")
         headers = {n: painter.layer(base_svg(scenes[n], box)) for n in plan}
         items, captions = {}, {}
+        shots = beats(scenes, parts, starts, words, total)
+        art = [(painter.layer(beat_picture(painter.icons, b, box)), painter.layer(beat_chip(b, box)) if b["chip"] else None,
+                [painter.layer(beat_words(b, k, box)) for k in range(len(b["words"]))] if subtitles else []) for b in shots]
         for n in plan:
-            for i in range(len(scenes[n]["items"])):
+            for i in range(len(scenes[n]["items"]) if scenes[n]["layout"] in OWN_LAYOUTS else 0):
                 drawing, caption = item_svg(painter.icons, scenes[n], i, box)
                 items[(n, i)] = painter.layer(drawing)
                 if caption:
@@ -643,7 +771,7 @@ def render(scenes, out_path, assets, voice="en-US-AriaNeural", rate="+0%", subti
         ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(FPS), "-i", "-",
          "-i", audio, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-maxrate", "3M", "-bufsize", "6M", "-pix_fmt", "yuv420p",
          "-c:a", "aac", "-b:a", "160k", "-shortest", "-movflags", "+faststart", out_path], stdin=subprocess.PIPE)
-    began, noted, w = time.monotonic(), 0, 0
+    began, noted, w, s = time.monotonic(), 0, 0, 0
     order = sorted(plan)
     try:
         for f in range(int(total * FPS)):
@@ -659,7 +787,8 @@ def render(scenes, out_path, assets, voice="en-US-AriaNeural", rate="+0%", subti
             scale, alpha = _pop(t - begin)
             _stamp(canvas, headers[n], scale, alpha)
             layout, current = scenes[n]["layout"], None
-            for i, at in appear.items():
+            drawn = layout in OWN_LAYOUTS
+            for i, at in (appear.items() if drawn else ()):
                 if t < at or (layout == "pitch" and any(at < later <= t for later in appear.values())):
                     continue                            # the pitch shows only the move being talked about
                 current, age = i, t - at
@@ -677,7 +806,21 @@ def render(scenes, out_path, assets, voice="en-US-AriaNeural", rate="+0%", subti
                 _stamp(canvas, captions[(n, current)], scale, alpha)
             while w < len(shown_words) and shown_words[w][1] <= t:
                 w += 1
-            if w < len(shown_words) and shown_words[w][0] <= t:
+            if not drawn and shots:
+                while s + 1 < len(shots) and shots[s + 1]["at"] <= t:
+                    s += 1
+                beat, (picture, chip, lines) = shots[s], art[s]
+                age = max(0.0, t - beat["at"])
+                scale, alpha = _pop(age, 0.2)
+                slide = round((1 - min(1.0, age / 0.16)) ** 2 * 140) * (1 if s % 2 else -1)
+                image, x, y = picture
+                _stamp(canvas, (image, x + slide, y), (0.55 + 0.45 * scale) * (1 + 0.025 * math.sin(age * 9)), alpha)
+                if chip:
+                    _stamp(canvas, chip)
+                if lines:
+                    lit = max([k for k, at in enumerate(beat["times"]) if at <= t] or [0])
+                    _stamp(canvas, lines[lit], 1.0, alpha, round((1 - min(1.0, age / 0.15)) * 50))
+            if drawn and w < len(shown_words) and shown_words[w][0] <= t:
                 scale, alpha = _pop(t - shown_words[w][0], 0.16)
                 _stamp(canvas, shown_words[w][2], 0.85 + 0.15 * scale, alpha)
             encoder.stdin.write(canvas.tobytes())
