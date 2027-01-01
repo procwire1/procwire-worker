@@ -11,13 +11,16 @@ BASE = {"ai": {"models": ["m"]}}
 
 
 class DB(FakeDB):
-    def __init__(self, used=0, **tables):
+    def __init__(self, used=0, keys=None, **tables):
         super().__init__(**tables)
         self.used = used
+        self.keys = {"pixabay": "p" * 20} if keys is None else keys
 
     def __call__(self, method, path, headers=None, json=None, **kw):
         if path == "rpc/video_quota_of":
             return {"limit": 1, "used": self.used}
+        if path == "rpc/worker_load_stock_keys":
+            return self.keys
         return super().__call__(method, path, headers=headers, json=json, **kw)
 
 
@@ -111,3 +114,24 @@ def test_cleanup_keeps_the_newest_three():
     db, gone = DB(video_jobs=rows), []
     v.cleanup(db, NOW, remove_files=gone.extend)
     assert gone == ["3.mp4", "4.mp4"]
+
+
+def test_no_stock_key_stops_before_the_script(tmp_path):
+    db = db_for({"topics": ["A"]}, keys={})
+    assert go(db, tmp_path) == [] and summary(db) == "Failed: no stock key" and not db.rows("video_jobs")
+
+
+def test_source_choice_prefers_own_keys_then_shared_then_another_provider():
+    own, shared = {"pexels": "a1,a2"}, {"pexels": "s1", "pixabay": "s2"}
+    assert v.choose_source("pexels", own, shared) == ("pexels", ["a1", "a2"], "your")
+    assert v.choose_source("pixabay", own, shared) == ("pixabay", ["s2"], "the shared")
+    assert v.choose_source("coverr", own, {}) == ("pexels", ["a1", "a2"], "your")
+    assert v.choose_source("x", {}, {}) == (None, [], "")
+
+
+def test_chosen_provider_reaches_the_renderer_and_the_config(tmp_path):
+    (tmp_path / "config.example.toml").write_text('llm_provider = "openai"\npexels_api_keys = []\n')
+    v.write_config(str(tmp_path), "pexels", ["k1", "k2"])
+    assert 'pexels_api_keys = ["k1", "k2"]' in (tmp_path / "config.toml").read_text()
+    cmd = v.command({"_source": "pexels"}, "s", ["a"], "id")
+    assert cmd[cmd.index("--video-source") + 1] == "pexels"

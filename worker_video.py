@@ -2,7 +2,9 @@
 
 Per user config: {topics[], script, keywords, about, extra, ai_topics, use_leads, schedule, length, aspect, voice, ... send}.
 The third-party renderer gets no Supabase, Telegram or Gemini secret, and its output is never printed (the Actions log is public).
-Environment: the worker's usual variables plus MPT_DIR (the checked-out fork) and PIXABAY_API_KEY."""
+Stock clips use the user's own Pixabay / Pexels / Coverr keys (Vault, several per provider), else the owner's shared ones.
+Environment: the worker's usual variables plus MPT_DIR (the checked-out fork) and optional PIXABAY_API_KEY,
+PEXELS_API_KEY, COVERR_API_KEY (shared keys, comma separated)."""
 import datetime as dt
 import json
 import os
@@ -34,6 +36,7 @@ DASHBOARD = "https://app.procwire.com/video/videos"
 
 WORDS = {30: 70, 60: 150, 90: 220}
 ASPECTS = ("9:16", "16:9", "1:1")
+SOURCES = {"pixabay": "Pixabay", "pexels": "Pexels", "coverr": "Coverr"}
 VOICES = ("en-US-AriaNeural-Female", "en-US-GuyNeural-Male", "en-GB-SoniaNeural-Female", "en-GB-RyanNeural-Male",
           "en-AU-NatashaNeural-Female", "en-ZA-LeahNeural-Female", "en-KE-AsiliaNeural-Female", "en-NG-AbeoNeural-Male",
           "sw-KE-ZuriNeural-Female", "sw-TZ-DaudiNeural-Male", "fr-FR-DeniseNeural-Female", "pt-BR-FranciscaNeural-Female",
@@ -63,31 +66,58 @@ def lines(value, limit=200):
 
 
 # ---------- the reference app ----------
-# Stock search: filmed footage only, and wide clips may be cropped into 9:16 (tall 4K stock is very rare).
-PIXABAY_PATCHES = (
-    ('"video_type": "all"', '"video_type": "film"'),
-    ("orientation_matches = aspect == VideoAspect.square or (",
-     "orientation_matches = aspect == VideoAspect.square or (aspect == VideoAspect.portrait and h >= 1440 and w >= h) or ("),
-)
+# Pixabay: filmed footage only. Pixabay and Coverr have very little tall footage, so wide clips are cropped into 9:16.
+PATCHES = {
+    "pixabay.py": (
+        ('"video_type": "all"', '"video_type": "film"'),
+        ("orientation_matches = aspect == VideoAspect.square or (",
+         "orientation_matches = aspect == VideoAspect.square or (aspect == VideoAspect.portrait and h >= 1440 and w >= h) or ("),
+    ),
+    "coverr.py": (
+        ('params["filter"] = "is_vertical:true"', 'pass  # tall footage is rare: wide clips are cropped'),
+        ("if aspect != VideoAspect.square and not _matches_video_aspect(",
+         "if aspect == VideoAspect.landscape and not _matches_video_aspect("),
+    ),
+}
 
 
-def prepare_engine(mpt_dir, pixabay_key):
+def prepare_engine(mpt_dir):
+    for name, patches in PATCHES.items():
+        path = os.path.join(mpt_dir, "app/providers/material", name)
+        src = open(path, encoding="utf-8").read()
+        for old, new in patches:
+            if new in src:
+                continue
+            if old not in src:
+                raise RuntimeError(f"{name} changed: the patch no longer fits")
+            src = src.replace(old, new)
+        open(path, "w", encoding="utf-8").write(src)
+
+
+def write_config(mpt_dir, source, keys):
+    """The renderer's config for one video. Several keys are used in turn by the reference itself."""
     cfg = open(os.path.join(mpt_dir, "config.example.toml"), encoding="utf-8").read()
-    for name, value in (("llm_provider", "gemini"), ("pixabay_api_keys", [pixabay_key])):
+    for name, value in (("llm_provider", "gemini"), (f"{source}_api_keys", list(keys))):
         cfg, found = re.subn(rf"(?m)^{name}\s*=.*$", lambda _: f"{name} = {json.dumps(value)}", cfg)
         if found != 1:
             raise RuntimeError(f"config.example.toml: expected one '{name}' line, found {found}")
     with open(os.path.join(mpt_dir, "config.toml"), "w", encoding="utf-8") as f:
         f.write(cfg)
-    path = os.path.join(mpt_dir, "app/providers/material/pixabay.py")
-    src = open(path, encoding="utf-8").read()
-    for old, new in PIXABAY_PATCHES:
-        if new in src:
-            continue
-        if old not in src:
-            raise RuntimeError("pixabay.py changed: the patch no longer fits")
-        src = src.replace(old, new)
-    open(path, "w", encoding="utf-8").write(src)
+
+
+def key_list(value):
+    return [k for k in re.split(r"[\s,]+", str(value or "")) if k][:5]
+
+
+def choose_source(wanted, own, shared):
+    """(source, keys, whose) for the chosen provider; if it has no key, any other provider that has one."""
+    wanted = pick(wanted, SOURCES, "pixabay")
+    order = [wanted] + [s for s in SOURCES if s != wanted]
+    for source in order:
+        for keys, whose in ((key_list((own or {}).get(source)), "your"), (key_list((shared or {}).get(source)), "the shared")):
+            if keys:
+                return source, keys, whose
+    return None, [], ""
 
 
 def command(config, script, terms, job_id):
@@ -98,7 +128,7 @@ def command(config, script, terms, job_id):
            "--video-subject=" + text(c.get("_topic"), 300),
            "--video-script=" + script,
            "--video-terms=" + ",".join(terms),
-           "--video-source", "pixabay",
+           "--video-source", pick(c.get("_source"), SOURCES, "pixabay"),
            "--video-aspect", pick(c.get("aspect"), ASPECTS, "9:16"),
            "--video-fit-mode", pick(c.get("fit"), ("cover", "contain"), "cover"),
            "--video-concat-mode", pick(c.get("order"), ("random", "sequential"), "random"),
@@ -328,10 +358,16 @@ def deliver(u, token, path, plan_text, send_file=send_video, send_text=wc.send_t
 
 # ---------- run ----------
 def run(base, token, shared_key, mpt_dir, db=worker.sb, only_user=None, now=None, make=None, store=None, ai=None, send=None,
-        hide=()):
+        stock=None):
     """make(config, script, terms, job_id, check_cancel, progress) -> mp4 path. store(object_path, file_path)."""
     now = now or dt.datetime.now(dt.timezone.utc)
-    make = make or (lambda *a: render(mpt_dir, *a, hide=hide))
+    def real_make(config, *a):
+        write_config(mpt_dir, config["_source"], config["_keys"])
+        try:
+            return render(mpt_dir, config, *a, hide=config["_keys"])
+        finally:
+            os.remove(os.path.join(mpt_dir, "config.toml"))
+    make = make or real_make
     store = store or upload
     cleanup(db, now)
     users = [u for u in wc.load_users(db, AUTO) if not only_user or u["user_id"] == only_user]
@@ -352,13 +388,13 @@ def run(base, token, shared_key, mpt_dir, db=worker.sb, only_user=None, now=None
             errors.append(f"{u['user_id'][:8]}: {type(ex).__name__}")
             continue
         started += 1
-        _run_user(db, u, base, token, shared_key, only_user, make, store, ai, send)
+        _run_user(db, u, base, token, shared_key, only_user, make, store, ai, send, stock)
     print(f"video: {started} run(s)")
     if errors:
         raise RuntimeError("could not check the schedule for: " + "; ".join(errors))
 
 
-def _run_user(db, u, base, token, shared_key, manual, make, store, ai, send):
+def _run_user(db, u, base, token, shared_key, manual, make, store, ai, send, stock):
     uid, config, st = u["user_id"], dict(u["config"]), u["plan"]
     redact = wc.make_redactor(u)
     L = wc.ModuleLog(db, uid, AUTO, "manual" if manual else "scheduled", redact)
@@ -383,6 +419,11 @@ def _run_user(db, u, base, token, shared_key, manual, make, store, ai, send):
         key = keypool.key_for(u.get("gemini_key"), shared_key)
         if not key:
             return stop("No Gemini key is available. Connect one in Settings.", "Failed: no AI key", "error")
+        own_stock = db("POST", "rpc/worker_load_stock_keys", json={"p_user": uid}) or {}
+        source, stock_keys, whose = choose_source(config.get("source"), own_stock, stock)
+        if not source:
+            return stop("No stock clip key. Add a free Pixabay or Pexels key in the Video Maker settings.", "Failed: no stock key", "error")
+        config["_source"], config["_keys"] = source, stock_keys
 
         done = [r["topic"] for r in db("GET", f"video_jobs?user_id=eq.{uid}&status=in.(rendering,ready,expired,deleted)"
                                              "&select=topic&order=created_at.desc&limit=200") or []]
@@ -410,6 +451,9 @@ def _run_user(db, u, base, token, shared_key, manual, make, store, ai, send):
                   "title": plan["topic"][:120], "script": plan["script"], "caption": plan["caption"], "aspect": aspect}])
         L("ok", f"Topic: {plan['topic']}")
         L("info", "Search words: " + ", ".join(plan["terms"]))
+        if source != pick(config.get("source"), SOURCES, "pixabay"):
+            L("warn", f"No key for {SOURCES[pick(config.get('source'), SOURCES, 'pixabay')]}, so {SOURCES[source]} is used.")
+        L("info", f"Stock clips from {SOURCES[source]} ({whose} key{'s' if len(stock_keys) > 1 else ''}).")
         L("info", "Making the voice, subtitles and video. This usually takes 5 to 20 minutes.")
         path = make(config, plan["script"], plan["terms"], job_id, check,
                     lambda m: L("info", f"Still working ({m} minutes so far)."))
@@ -458,9 +502,10 @@ def main(env=None):
     env = os.environ if env is None else env
     if not (worker.URL.startswith("http") and worker.KEY):
         raise SystemExit("Missing SUPABASE_URL or SUPABASE_SERVICE_KEY")
-    mpt_dir, pixabay = env.get("MPT_DIR"), (env.get("PIXABAY_API_KEY") or "").strip()
-    if not mpt_dir or not pixabay:
-        raise SystemExit("Missing MPT_DIR or PIXABAY_API_KEY (add the Pixabay key in the repo's Actions secrets)")
+    mpt_dir = env.get("MPT_DIR")
+    if not mpt_dir:
+        raise SystemExit("Missing MPT_DIR")
+    stock = {s: env.get(f"{s.upper()}_API_KEY") or "" for s in SOURCES}
     only = (env.get("ONLY_USER_ID") or "").strip().lower() or None
     if only and not tick.UUID.fullmatch(only):
         raise SystemExit("ONLY_USER_ID is not a valid user id")
@@ -471,9 +516,9 @@ def main(env=None):
     shared = env.get("GEMINI_API_KEY") or None
     keypool.register_shared(shared)
     token = env.get("TELEGRAM_BOT_TOKEN") or None
-    prepare_engine(mpt_dir, pixabay)
+    prepare_engine(mpt_dir)
     try:
-        run(radar.load_config(), token, shared, mpt_dir, only_user=only, hide=(pixabay,))
+        run(radar.load_config(), token, shared, mpt_dir, only_user=only, stock=stock)
     finally:
         tick.tell_owner(token, env.get("ADMIN_CHAT_ID"), settings=settings)
         tick.report_keys()
