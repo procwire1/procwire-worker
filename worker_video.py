@@ -381,7 +381,7 @@ def send_video(token, chat, path, caption, post=requests.post):
 def deliver(u, token, path, plan_text, send_file=send_video, send_text=wc.send_text):
     """Telegram gets a phone-sized copy of the file; if that fails, and for Discord and Slack, a message with the link."""
     chans, sent = worker.channels_of(u), []
-    note = f"{plan_text}\n\nDownload it here: {DASHBOARD}"
+    note = f"{plan_text}\n\nDownload it from the Videos tab: {DASHBOARD}"
     for chan in chans:
         try:
             name = worker.CHANNEL_NAME[chan]
@@ -520,7 +520,7 @@ def _run_user(db, u, base, token, shared_key, manual, make, store, ai, send, sto
             if sent:
                 L("ok", "Sent to " + " and ".join(sent) + ".")
             elif chans:
-                L("warn", "Could not send it to your alert channel. Download it from the Videos page.")
+                L("warn", "Could not send it to your alert channel. Download it from the Videos tab.")
         L("ok", "Finished: your video is ready.")
         wc.finish(db, uid, AUTO, "Video ready")
     except wc.Cancelled:
