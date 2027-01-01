@@ -379,6 +379,11 @@ SCENE_SCHEMA = {"type": "OBJECT", "required": ["topic", "caption", "scenes"], "p
             "move": {"type": "STRING", "enum": list(animate.MOVES)}, "code": _S}}}}}}}}
 
 
+def said(value):
+    """Only the words, so that punctuation, spaces and capitals do not count as a change."""
+    return re.findall(r"\w+", value.lower())
+
+
 def build_scene_prompt(config, topic, own_script, leads, done):
     head = build_prompt(config, topic, "", leads, done).split("\n\nWrite a script")[0]
     words = WORDS.get(config.get("length"), 70)
@@ -415,12 +420,17 @@ def build_scene_prompt(config, topic, own_script, leads, done):
 def write_scenes(config, models, key, topic, leads, done, ai=None):
     prompt = build_scene_prompt(config, topic, text(config.get("_script"), 3000), leads, done)
     ask = ai or (lambda m, p, k: ask_gemini(m, p, k, system=SCENE_SYSTEM, schema=SCENE_SCHEMA))
-    got = keypool.run(models, key, lambda model, k: ask(model, prompt, k))
-    scenes = animate.scenes_from(got.get("scenes"))
+    own = text(config.get("_script"), 3000)
+    for _ in range(2):  # the user's own words: one more try if the AI changed them
+        got = keypool.run(models, key, lambda model, k: ask(model, prompt, k))
+        scenes = animate.scenes_from(got.get("scenes"))
+        changed = bool(own) and said(animate.narration(scenes)) != said(own)
+        if scenes and not changed:
+            break
     if not scenes:
         raise RuntimeError("the AI did not return the scenes")
     return {"topic": topic or text(got.get("topic"), 300), "script": animate.narration(scenes)[:3000], "terms": [],
-            "caption": text(got.get("caption"), 700), "scenes": scenes}
+            "caption": text(got.get("caption"), 700), "scenes": scenes, "changed": changed}
 
 
 def animate_video(config, job_id, check_cancel, progress, assets=None, draw=animate.render):
@@ -484,7 +494,7 @@ def deliver(u, token, path, plan_text, send_file=send_video, send_text=wc.send_t
 
 # ---------- run ----------
 def run(base, token, shared_key, mpt_dir, db=worker.sb, only_user=None, now=None, make=None, store=None, ai=None, send=None,
-        stock=None):
+        stock=None, share="off"):
     """make(config, script, terms, job_id, check_cancel, progress) -> mp4 path. store(object_path, file_path)."""
     now = now or dt.datetime.now(dt.timezone.utc)
     def real_make(config, script, terms, job_id, check_cancel, progress):
@@ -517,7 +527,9 @@ def run(base, token, shared_key, mpt_dir, db=worker.sb, only_user=None, now=None
             errors.append(f"{u['user_id'][:8]}: {type(ex).__name__}")
             continue
         started += 1
-        _run_user(db, u, base, token, shared_key, only_user, make, store, ai, send, stock)
+        # the owner's stock keys, only for the users the admin site allows
+        allowed = share == "all" or (share == "pro" and u["plan"].get("plan") == "pro")
+        _run_user(db, u, base, token, shared_key, only_user, make, store, ai, send, stock if allowed else None)
     print(f"video: {started} run(s)")
     if errors:
         raise RuntimeError("could not check the schedule for: " + "; ".join(errors))
@@ -533,6 +545,8 @@ def _run_user(db, u, base, token, shared_key, manual, make, store, ai, send, sto
 
     def stop(message, summary, level="warn"):
         L(level, message)
+        if level == "error" and not manual:  # nobody is watching a scheduled run, so ring the bell
+            wc.notify(db, uid, "Video not made", redact(message), "video-logs", "View logs")
         wc.finish(db, uid, AUTO, summary)
 
     try:
@@ -558,10 +572,13 @@ def _run_user(db, u, base, token, shared_key, manual, make, store, ai, send, sto
         config["_source"], config["_keys"] = source, stock_keys
 
         done = [r["topic"] for r in db("GET", f"video_jobs?user_id=eq.{uid}&status=in.(rendering,ready,expired,deleted)"
-                                             "&select=topic&order=created_at.desc&limit=200") or []]
+                                             "&select=topic,status,duration_seconds&order=created_at.desc&limit=200") or []
+                # a deleted job that never became a video does not use up its topic
+                if r.get("status") != "deleted" or r.get("duration_seconds") is not None]
         own = text(config.get("script"), 3000) if manual else ""   # your own script is for Run now only
         config["_script"] = own
-        topic = next_topic(config, done) or (own.split(".")[0][:120] if own else "")
+        # your own script is its own topic: it must not take one from the list
+        topic = own.split(".")[0][:120] if own else next_topic(config, done)
         leads = []
         if not topic:
             if not config.get("ai_topics"):
@@ -573,6 +590,8 @@ def _run_user(db, u, base, token, shared_key, manual, make, store, ai, send, sto
         ai_cfg = base.get("ai") or {}
         plan = (write_scenes if animated else write_script)(config, radar.models_of(ai_cfg), key, topic, leads, done, ai)
         config["_scenes"] = plan.get("scenes")
+        if plan.get("changed"):
+            L("warn", "The AI changed some words of your script. Check the video before you use it.")
         plans.add_ai(db, uid, price)
         config["_topic"] = plan["topic"]
         check()
@@ -656,7 +675,7 @@ def main(env=None):
     token = env.get("TELEGRAM_BOT_TOKEN") or None
     prepare_engine(mpt_dir)
     try:
-        run(radar.load_config(), token, shared, mpt_dir, only_user=only, stock=stock)
+        run(radar.load_config(), token, shared, mpt_dir, only_user=only, stock=stock, share=settings.get("shared_video_keys"))
     finally:
         tick.tell_owner(token, env.get("ADMIN_CHAT_ID"), settings=settings)
         tick.report_keys()
