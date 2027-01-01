@@ -39,7 +39,7 @@ jobs:
           sudo apt-get install -y -qq ffmpeg
           pip install -q -r requirements.txt uv==0.13.15 playwright==1.63.0 edge-tts==7.3.1 pillow==11.3.0
           python -m playwright install --with-deps chromium > /dev/null
-          npm install --no-save --no-audit --no-fund --silent --prefix "$RUNNER_TEMP/assets" @tabler/icons@3.65.0 @fontsource/patrick-hand@5.2.8
+          npm install --no-save --no-audit --no-fund --silent --prefix "$RUNNER_TEMP/assets" @tabler/icons@3.65.0 @fontsource/patrick-hand@5.2.8 @fontsource/montserrat@5.2.8
           cd mpt && uv sync --frozen
       - name: Run Video Maker
         env:
@@ -55,4 +55,4 @@ jobs:
           COVERR_API_KEY: ${{ secrets.COVERR_API_KEY }}
           ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
           ONLY_USER_ID: ${{ inputs.user_id }}
-        run: python worker_video.py
+        run: python director.py
