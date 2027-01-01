@@ -34,7 +34,7 @@ OPPONENTS = ((0.32, 0.57), (0.68, 0.57))
 MOVES = ("pass_left", "pass_right", "pass_back", "pass_forward", "dribble", "run", "press", "scan", "space", "shoot")
 GAP_LINE, GAP_SCENE, TAIL = 0.15, 0.4, 0.8
 
-# Names from the Tabler icon set (MIT). The AI picks from this list; anything else becomes "point".
+# Names from the Tabler icon set (MIT). The AI picks from this list; otherwise one is chosen from the words (pick_icon).
 ICONS = """user users user-check user-x users-group friends mood-smile mood-sad brain bulb target flag trophy medal star heart
 thumb-up thumb-down check x alert-triangle help-circle info-circle question-mark clock calendar hourglass bell eye ear message
 messages mail phone device-mobile device-laptop device-desktop keyboard mouse wifi world cloud server database code terminal-2
@@ -46,7 +46,7 @@ ball-tennis stretching activity heartbeat apple salad bread meat cup bottle drop
 plant-2 tree seedling recycle tools tool hammer settings adjustments robot cpu video camera photo microphone headphones music
 player-play speakerphone hash at link share send download upload refresh repeat arrows-shuffle route map map-pin
 compass stairs ladder door key-off puzzle cube dice chess scale gavel pray cross bed zzz first-aid-kit stethoscope pill
-vaccine mask-face paw dog cat fish coffee chef-hat tools-kitchen-2 scissors needle shirt diamond crown confetti point
+vaccine paw dog cat fish coffee chef-hat tools-kitchen-2 scissors needle shirt diamond crown confetti point
 circle-check circle-x plus minus equal percentage infinity ban hand-stop hand-finger mood-happy mood-nervous""".split()
 
 # A stick person 250 units tall with the feet at 0,0: arm and leg joints per pose.
@@ -59,6 +59,29 @@ POSES = {
     "walk":    (((-34, -122), (-62, -92)), ((36, -118), (62, -132)), ((-20, -44), (-52, 0)), ((34, -48), (44, 0))),
 }
 MOUTHS = {"happy": "M-14,-193 Q0,-178 14,-193", "sad": "M-14,-186 Q0,-200 14,-186", "ok": "M-12,-190 L12,-190"}
+
+
+# Word beginnings that suggest an icon, for when the AI names none (or one that does not exist).
+HINTS = (("eye watch look see observ scan notic", "eye"), ("listen hear voice vocal tone sound", "ear"), ("ask question wonder curious", "help-circle"),
+         ("talk speak say word conversation message reply", "messages"), ("mind brain think psycholog memor learn bias", "brain"),
+         ("posture body stance gesture person people personal behav", "user"), ("group team friend family others social", "users"),
+         ("goal target focus aim baseline normal", "target"), ("context environment world global", "world"), ("book read library stud lesson", "book"),
+         ("time hour day daily schedule wait", "clock"), ("money price pay cash cost save sav budget", "coin"), ("grow increase profit sale result", "trending-up"),
+         ("feel love care emotion heart kind", "heart"), ("happy smile comfort", "mood-smile"), ("sad stress anger angry fear", "mood-sad"),
+         ("safe protect secur guard trust", "shield-check"), ("password lock private", "lock"), ("check verify confirm correct", "circle-check"),
+         ("avoid stop never mistake wrong", "ban"), ("warn danger risk careful", "alert-triangle"), ("search find discover decode secret hidden signal clue", "search"),
+         ("write note plan list", "clipboard-check"), ("phone mobile app", "device-mobile"), ("computer laptop online", "device-laptop"),
+         ("idea tip insight master", "bulb"), ("win success best achiev", "trophy"), ("start launch begin", "rocket"), ("step habit practice repeat", "repeat"))
+
+
+def pick_icon(*words):
+    """The first hint matching a word: the label before the other text, its last word first."""
+    for value in words:
+        for word in reversed(re.findall(r"[a-z]+", str(value or "").lower())):      # the noun usually comes last
+            for starts, icon in HINTS:
+                if any(word == s or (len(s) > 3 and word.startswith(s)) for s in starts.split()):
+                    return icon
+    return "bulb"
 
 
 # ---------- scenes ----------
@@ -79,7 +102,8 @@ def scenes_from(raw):
             if not isinstance(it, dict):
                 continue
             items.append({"say": clip(it.get("say"), 300), "label": clip(it.get("label"), 30), "sub": clip(it.get("sub"), 40),
-                          "icon": it.get("icon") if it.get("icon") in ICONS else "point",
+                          "icon": it.get("icon") if it.get("icon") in ICONS and it.get("icon") != "point"
+                          else pick_icon(it.get("label"), it.get("sub"), it.get("say"), sc.get("heading")),
                           "pose": it.get("pose") if it.get("pose") in POSES else "",
                           "mood": it.get("mood") if it.get("mood") in MOUTHS else "ok",
                           "bubble": clip(it.get("bubble"), 24), "tone": it.get("tone") if it.get("tone") in TONES else "plain",
@@ -565,7 +589,9 @@ def timeline(parts, starts, total, scenes):
         said = {i: at for (scene, i, _), at in zip(parts, starts) if scene == n and i is not None}
         if scenes[n]["layout"] == "statement":   # one big drawing: never leave the card empty while the lead-in is spoken
             said = {i: begin + 0.2 for i in said}
-        shown, last = {}, begin + 0.25
+        if 0 in said:                            # likewise for the first item of any card
+            said[0] = begin + 0.2
+        shown, last = {}, begin + 0.2
         for i in range(len(scenes[n]["items"])):
             last = said.get(i, last)
             shown[i] = last

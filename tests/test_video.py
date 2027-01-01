@@ -158,14 +158,14 @@ SCENES = {"topic": "T", "caption": "c", "scenes": [
 
 def test_scenes_are_trimmed_to_what_can_be_drawn():
     sc = a.scenes_from(SCENES["scenes"])
-    assert len(sc) == 1 and sc[0]["items"][0]["icon"] == "point" and sc[0]["items"][0]["pose"] == ""
+    assert len(sc) == 1 and sc[0]["items"][0]["icon"] == a.pick_icon(sc[0]["items"][0]["label"], "") and sc[0]["items"][0]["pose"] == ""
     assert a.narration(sc) == "Lead in. One. Two." and a.scenes_from("junk") == []
     assert "&lt;script&gt;" in a.header_svg({"kicker": "", "heading": "<script>"}).lower()
 
 
 def test_drawings_appear_when_their_sentence_starts():
     sc = a.scenes_from(SCENES["scenes"])
-    assert a.timeline(a.segments(sc), [0.0, 1.0, 2.0], 3.0, sc)[0] == (0.0, 3.0, {0: 1.0, 1: 2.0})
+    assert a.timeline(a.segments(sc), [0.0, 1.0, 2.0], 3.0, sc)[0] == (0.0, 3.0, {0: 0.2, 1: 2.0})
 
 
 def test_animated_video_needs_no_stock_key(tmp_path):
@@ -214,3 +214,9 @@ def test_every_layout_draws_in_every_shape(tmp_path):
 def test_music_is_composed_here(tmp_path):
     a.music_loop(str(tmp_path / "m.wav"), "upbeat", rate=2000)
     assert (tmp_path / "m.wav").stat().st_size > 10000
+
+
+def test_an_item_without_an_icon_gets_one_from_its_words():
+    assert a.pick_icon("Watch eyes") == "eye" and a.pick_icon("Listen to vocal tone") == "ear"
+    assert a.pick_icon("", "", "Unmatched zzz") == "bulb"
+    assert all(icon in a.ICONS for _, icon in a.HINTS)

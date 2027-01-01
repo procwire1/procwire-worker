@@ -374,7 +374,7 @@ _S = {"type": "STRING"}
 SCENE_SCHEMA = {"type": "OBJECT", "required": ["topic", "caption", "scenes"], "properties": {
     "topic": _S, "caption": _S, "scenes": {"type": "ARRAY", "items": {"type": "OBJECT", "required": ["layout", "heading", "say", "items"], "properties": {
         "layout": {"type": "STRING", "enum": list(animate.LAYOUTS)}, "kicker": _S, "heading": _S, "say": _S,
-        "items": {"type": "ARRAY", "items": {"type": "OBJECT", "required": ["say", "label"], "properties": {
+        "items": {"type": "ARRAY", "items": {"type": "OBJECT", "required": ["say", "label", "icon"], "properties": {
             "say": _S, "label": _S, "sub": _S, "icon": _S, "pose": _S, "mood": _S, "bubble": _S, "tone": _S,
             "move": {"type": "STRING", "enum": list(animate.MOVES)}, "code": _S}}}}}}}}
 
@@ -401,7 +401,8 @@ def build_scene_prompt(config, topic, own_script, leads, done):
         "- terminal: ONLY for computers, software or cyber security: a screen, 2 to 5 items, each with a 'code' line of at most 34 "
         "characters that illustrates the sentence. Lines are made-up examples: never a working attack command, password or real address\n"
         "Each item is one spoken sentence ('say') plus its drawing: 'label' (1 to 3 words), optional 'sub' (under 6 words), and "
-        "either 'pose' (a person: stand, worried, calm, talk, cheer, walk; with 'mood' happy, sad or ok) or 'icon'. Use a person "
+        "an 'icon' that shows its meaning, chosen from the list below. Add 'pose' (a person: stand, worried, calm, talk, cheer, walk; "
+        "with 'mood' happy, sad or ok) to draw a person instead of the icon. Use a person "
         "when someone is doing or feeling something, an icon for a thing. 'bubble' is an optional few words the person says, only "
         "in steps. 'tone' is good, bad or plain. The scene's own 'say' is a very short lead-in of at most 8 words, or empty; "
         "leave it empty in the first scene. 'kicker' is an optional small title, 'heading' at most 4 words. Labels, headings and "
