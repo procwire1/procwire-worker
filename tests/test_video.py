@@ -2,6 +2,7 @@ import datetime as dt
 
 import pytest
 
+import animate as a
 import worker_video as v
 from fakedb import FakeDB
 
@@ -147,3 +148,50 @@ def test_failed_video_upload_still_sends_the_link(tmp_path):
     user = {"user_id": UID, "telegram_chat_id": "123456", "config": {"alert_channels": ["telegram"]}}
     chans, sent = v.deliver(user, "t", str(f), "caption", send_file=boom, send_text=lambda u, t, m: (notes.append(m), (1, 0))[1])
     assert sent == ["Telegram (link only)"] and v.DASHBOARD in notes[0]
+
+
+SCENES = {"topic": "T", "caption": "c", "scenes": [
+    {"layout": "steps", "heading": "H", "say": "Lead in.", "items": [{"say": "One.", "label": "One", "icon": "nonsense", "pose": "fly"},
+                                                                    {"say": "Two.", "label": "Two", "pose": "calm"}]},
+    {"layout": "bad", "heading": "X", "say": "", "items": []}]}
+
+
+def test_scenes_are_trimmed_to_what_can_be_drawn():
+    sc = a.scenes_from(SCENES["scenes"])
+    assert len(sc) == 1 and sc[0]["items"][0]["icon"] == "point" and sc[0]["items"][0]["pose"] == ""
+    assert a.narration(sc) == "Lead in. One. Two." and a.scenes_from("junk") == []
+    assert "&lt;script&gt;" in a.header_svg({"kicker": "", "heading": "<script>"}).lower()
+
+
+def test_drawings_appear_when_their_sentence_starts():
+    sc = a.scenes_from(SCENES["scenes"])
+    assert a.timeline(a.segments(sc), [0.0, 1.0, 2.0], 3.0, sc)[0] == (0.0, 3.0, {0: 1.0, 1: 2.0})
+
+
+def test_animated_video_needs_no_stock_key(tmp_path):
+    db = db_for({"topics": ["A"], "style": "animated", "aspect": "16:9"}, keys={})
+    seen = {}
+
+    def make(config, script, terms, job_id, check, progress):
+        seen.update(script=script, scenes=config["_scenes"])
+        d = tmp_path / job_id
+        d.mkdir()
+        (d / "final-1.mp4").write_bytes(b"x")
+        return str(d / "final-1.mp4")
+
+    v.run(BASE, None, None, "mpt", db=db, only_user=UID, now=NOW, make=make, store=lambda o, p: None,
+          ai=lambda m, p, k: SCENES, send=lambda *x: ([], []))
+    job = db.rows("video_jobs")[0]
+    assert job["status"] == "ready" and job["aspect"] == "9:16" and seen["script"] == "Lead in. One. Two." and len(seen["scenes"]) == 1
+
+
+def test_animation_settings_reach_the_renderer(tmp_path):
+    got = {}
+
+    def draw(scenes, out, assets, **kw):
+        got.update(kw)
+        return out
+
+    v.animate_video({"_scenes": [], "voice": "en-GB-RyanNeural-Male", "voice_rate": 1.1, "text_color": "red", "font_size": 75},
+                    "id", lambda: None, lambda m: None, assets="x", draw=draw)
+    assert got["voice"] == "en-GB-RyanNeural" and got["rate"] == "+10%" and got["colour"] == "#ffd60a" and got["size"] == 150
