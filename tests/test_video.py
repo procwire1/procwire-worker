@@ -53,7 +53,7 @@ def summary(db):
 
 
 def test_makes_a_video_from_the_next_unused_topic(tmp_path):
-    db = db_for({"topics": ["First", "Second"]}, video_jobs=[{"id": "a", "user_id": UID, "status": "deleted", "topic": "first"}])
+    db = db_for({"topics": ["First", "Second"]}, video_jobs=[{"id": "a", "user_id": UID, "status": "deleted", "topic": "first", "duration_seconds": 30}])
     stored = go(db, tmp_path)
     job = db.rows("video_jobs")[-1]
     assert job["status"] == "ready" and job["topic"] == "Second" and stored == [f"{UID}/{job['id']}.mp4"]
@@ -220,3 +220,32 @@ def test_an_item_without_an_icon_gets_one_from_its_words():
     assert a.pick_icon("Watch eyes") == "eye" and a.pick_icon("Listen to vocal tone") == "ear"
     assert a.pick_icon("", "", "Unmatched zzz") == "bulb"
     assert all(icon in a.ICONS for _, icon in a.HINTS)
+
+
+def test_said_ignores_punctuation_but_not_words():
+    assert v.said("Hello, World!") == v.said("hello world")
+    assert v.said("hello world") != v.said("hello there world")
+
+
+def test_animated_own_script_is_asked_again_when_changed():
+    calls = []
+
+    def ai(model, prompt, key):
+        calls.append(1)
+        return {"scenes": [{"layout": "statement", "say": "Other words.", "items": []}]}
+
+    plan = v.write_scenes({"_script": "My own words."}, ["m"], "k", "t", [], [], ai)
+    assert len(calls) == 2 and plan["changed"]
+
+
+@pytest.mark.parametrize("share,plan,allowed", [("off", "pro", False), ("pro", "free", False), ("pro", "pro", True),
+                                                ("all", "free", True), (None, "pro", False)])
+def test_shared_stock_keys_follow_the_admin_setting(monkeypatch, share, plan, allowed):
+    seen = []
+    monkeypatch.setattr(v, "cleanup", lambda *a: None)
+    monkeypatch.setattr(v.wc, "load_users", lambda *a: [{"user_id": UID, "config": {}}])
+    monkeypatch.setattr(v.plans, "status", lambda *a: {"plan": plan})
+    monkeypatch.setattr(v.wc, "claim", lambda *a: True)
+    monkeypatch.setattr(v, "_run_user", lambda *a: seen.append(a[-1]))
+    v.run({}, None, None, "", db=None, only_user=UID, stock={"pixabay": "k"}, share=share)
+    assert seen == [{"pixabay": "k"} if allowed else None]
