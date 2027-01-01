@@ -135,3 +135,15 @@ def test_chosen_provider_reaches_the_renderer_and_the_config(tmp_path):
     assert 'pexels_api_keys = ["k1", "k2"]' in (tmp_path / "config.toml").read_text()
     cmd = v.command({"_source": "pexels"}, "s", ["a"], "id")
     assert cmd[cmd.index("--video-source") + 1] == "pexels"
+
+
+def test_failed_video_upload_still_sends_the_link(tmp_path):
+    f = tmp_path / "v.mp4"
+    f.write_bytes(b"x")
+
+    def boom(*a):
+        raise ConnectionError("https://api.telegram.org/botSECRET/sendVideo")
+    notes = []
+    user = {"user_id": UID, "telegram_chat_id": "123456", "config": {"alert_channels": ["telegram"]}}
+    chans, sent = v.deliver(user, "t", str(f), "caption", send_file=boom, send_text=lambda u, t, m: (notes.append(m), (1, 0))[1])
+    assert sent == ["Telegram (link only)"] and v.DASHBOARD in notes[0]

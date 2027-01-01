@@ -31,6 +31,8 @@ BUCKET = "videos"
 MAX_PER_RUN = 2                 # renders in one scheduled run; the rest are picked up 15 minutes later
 RENDER_TIMEOUT = 35 * 60
 MAX_BYTES = 49 * 1024 * 1024    # storage and Telegram both refuse files over 50 MB
+PHONE_BYTES = 18 * 1024 * 1024  # Telegram gets a lighter copy: a 28 MB upload from GitHub has failed
+TERMS = {30: 6, 60: 9, 90: 12}  # more search phrases for longer videos, so fewer unrelated or repeated clips
 KEEP_PER_USER, KEEP_DAYS = 3, 7
 DASHBOARD = "https://app.procwire.com/video/videos"
 
@@ -231,6 +233,17 @@ def shrink(path, limit=MAX_BYTES):
     return small
 
 
+def louder(path):
+    """Bring the sound up to the usual level for social apps (-14 LUFS). The picture is copied untouched."""
+    out = path[:-4] + "-loud.mp4"
+    try:
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-c:v", "copy", "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
+                        "-ar", "44100", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", out], check=True, timeout=600)
+    except (OSError, subprocess.SubprocessError):
+        return path
+    return out
+
+
 # ---------- storage ----------
 def _storage_url(path):
     return worker.URL.rsplit("/rest/v1", 1)[0] + "/storage/v1/" + path
@@ -290,6 +303,7 @@ def ask_gemini(model, prompt, key, post=requests.post):
 def build_prompt(config, topic, own_script, leads, done):
     voice = pick(config.get("voice"), VOICES, VOICES[0])
     words = WORDS.get(config.get("length"), 70)
+    count = TERMS.get(config.get("length"), 6)
     p = [f"Language of the narration and caption: the language of locale {voice[:5]}."]
     if config.get("about"):
         p.append("About the business: " + text(config["about"], 1000))
@@ -307,8 +321,9 @@ def build_prompt(config, topic, own_script, leads, done):
         p.append(f"Write a script of about {words} words that opens with a strong first sentence.")
         if config.get("extra"):
             p.append("Extra wishes: " + text(config["extra"], 500))
-    p.append("'terms': 6 English stock-video search phrases of 1 to 3 words, in the order of the script. Each must be something "
-             "a camera can film (people, places, objects, actions), never an abstract idea or an app name.")
+    p.append(f"'terms': {count} different English stock-video search phrases of 1 to 3 words, in the order of the script. Each must be "
+             "something a camera can film (people, places, objects, actions) and clearly belong to the topic, never an abstract idea "
+             "or an app name. Avoid words that bring up animations, green screens or visual effects.")
     p.append("'caption': one or two sentences for a social post, then 3 to 5 hashtags.")
     return "\n\n".join(p)
 
@@ -322,7 +337,7 @@ def write_script(config, models, key, topic, leads, done, ai=None):
     terms = terms or [str(t).replace(",", " ").strip()[:40] for t in got.get("terms") or [] if str(t).strip()]
     if not script or not terms:
         raise RuntimeError("the AI did not return a script")
-    return {"topic": topic or text(got.get("topic"), 300), "script": script, "terms": terms[:8], "caption": text(got.get("caption"), 700)}
+    return {"topic": topic or text(got.get("topic"), 300), "script": script, "terms": terms[:TERMS.get(config.get("length"), 6)], "caption": text(got.get("caption"), 700)}
 
 
 def next_topic(config, done):
@@ -334,25 +349,35 @@ def next_topic(config, done):
 def send_video(token, chat, path, caption, post=requests.post):
     with open(path, "rb") as f:
         r = post(f"https://api.telegram.org/bot{token}/sendVideo", data={"chat_id": chat, "caption": caption[:1000]},
-                 files={"video": ("video.mp4", f, "video/mp4")}, timeout=300)
+                 files={"video": ("video.mp4", f, "video/mp4")}, timeout=180)
+    if r.status_code != 200:
+        print(f"  Telegram refused the video: HTTP {r.status_code}")
     return r.status_code == 200
 
 
 def deliver(u, token, path, plan_text, send_file=send_video, send_text=wc.send_text):
-    """Telegram gets the file itself; Discord and Slack get a message with the link to the dashboard."""
+    """Telegram gets a phone-sized copy of the file; if that fails, and for Discord and Slack, a message with the link."""
     chans, sent = worker.channels_of(u), []
     note = f"{plan_text}\n\nDownload it here: {DASHBOARD}"
     for chan in chans:
         try:
-            if chan == "telegram":
-                ok = bool(token) and send_file(token, u["telegram_chat_id"], path, plan_text)
-            else:
-                ok = send_text({**u, "config": {"alert_channels": [chan]}}, token, note)[0] > 0
+            name = worker.CHANNEL_NAME[chan]
+            if chan == "telegram" and token:
+                try:
+                    ok = send_file(token, u["telegram_chat_id"], shrink(path, PHONE_BYTES), plan_text)
+                except Exception as ex:  # noqa: BLE001  never print the message: it can hold the bot token
+                    print(f"  video upload to Telegram failed: {type(ex).__name__}")
+                    ok = False
+                if ok:
+                    sent.append(name)
+                    continue
+                name += " (link only)"
+            ok = send_text({**u, "config": {"alert_channels": [chan]}}, token, note)[0] > 0
         except Exception as ex:  # noqa: BLE001
             print(f"  send to {chan} failed: {type(ex).__name__}")
             ok = False
         if ok:
-            sent.append(worker.CHANNEL_NAME[chan])
+            sent.append(name)
     return chans, sent
 
 
@@ -458,7 +483,7 @@ def _run_user(db, u, base, token, shared_key, manual, make, store, ai, send, sto
         path = make(config, plan["script"], plan["terms"], job_id, check,
                     lambda m: L("info", f"Still working ({m} minutes so far)."))
         check()
-        path = shrink(path)
+        path = shrink(louder(path))
         object_path = f"{uid}/{job_id}.mp4"
         seconds, size = int(duration_of(path)), os.path.getsize(path)
         store(object_path, path)
