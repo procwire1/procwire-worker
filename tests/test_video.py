@@ -249,3 +249,21 @@ def test_shared_stock_keys_follow_the_admin_setting(monkeypatch, share, plan, al
     monkeypatch.setattr(v, "_run_user", lambda *a: seen.append(a[-1]))
     v.run({}, None, None, "", db=None, only_user=UID, stock={"pixabay": "k"}, share=share)
     assert seen == [{"pixabay": "k"} if allowed else None]
+
+
+def test_blog_prompt_gets_the_post_not_the_business():
+    p = v.build_prompt({"about": "I sell books", "_post": "Title: T\nSign six is here"}, "T", "", [], [])
+    assert "Sign six is here" in p and "I sell books" not in p and "name every one" in p
+
+
+def test_the_picture_changes_every_few_spoken_words():
+    line = "Sign one: the task rarely happens, maybe once every few months."
+    sc = a.scenes_from([{"layout": "checklist", "heading": "H", "say": "", "items": [
+        {"say": line, "label": "Sign 1", "icon": "hourglass", "cues": [{"word": "months", "icon": "calendar"}, {"word": "x", "icon": "nope"}]}]}])
+    got = a.beats(sc, a.segments(sc), [0.0], [], 6.0)
+    assert " ".join(w for b in got for w in b["words"]) == line and len(got) >= 3 and got[-1]["icon"] == "calendar"
+    assert all(x["at"] < y["at"] and x["icon"] != y["icon"] for x, y in zip(got, got[1:]))
+
+
+def test_word_times_come_from_the_voice():
+    assert a.token_times(["Save", "10", "minutes."], [(1.0, 1.2, "Save"), (1.3, 1.5, "10"), (1.6, 2.0, "minutes")], 1.0, 2.1) == [1.0, 1.3, 1.6]
