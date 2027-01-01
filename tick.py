@@ -34,7 +34,8 @@ def parse_env(env):
 # What the owner can change on the admin site (table admin_settings). These are the values used when nothing was saved or the
 # database could not be reached, so a database hiccup never stops the worker or silences the defaults.
 DEFAULTS = {"alert_gemini_rejected": True, "alert_gemini_limit": True, "alert_automation_crashed": True, "alert_new_signup": True,
-            "max_feeds_per_user": 10, "max_user_minutes": 15, "pause_all": False}
+            "max_feeds_per_user": 10, "max_user_minutes": 15, "pause_all": False,
+            "shared_video_keys": "off"}  # who may use the owner's stock keys: off, pro or all
 
 
 def load_settings(fetch=None):
