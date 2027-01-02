@@ -54,8 +54,10 @@ def prompt(topic, lines, wanted, colours):
         f"- Flat style with thick outlines: stroke {ink}, stroke-width 8 to 14. Fills: {one}, {two}, {three}, and {ink}. "
         f"The background is {bg}; do not draw a background rectangle.\n"
         "- Use rich detail: 15 to 60 shapes per scene, curves with <path>. Draw objects large and recognisable.\n"
-        "- Text only where the real object would show it (a screen, a sign, a label): at most 6 words, font-size 44 or more, "
-        "and it must fit inside what it is drawn on.\n"
+        "- Text only where the real object would show it (a screen, a sign, a label): at most 4 short lines, font-size 56 or more, "
+        "and it must fit inside what it is drawn on, so draw screens and signs large.\n"
+        "- Never write a version number, price, address, result or command that the narration does not give or that you are "
+        "not certain is correct. Leave it out or draw plain lines.\n"
         "- Only g, path, rect, circle, ellipse, line, polyline, polygon, text, tspan. No style, CSS, images, links, filters, "
         "gradients, or scripts.\n"
         "- Every scene must differ clearly from the others in subject and layout."])
@@ -82,6 +84,9 @@ def clean(svg):
             if name in ATTRS and "url" not in value.lower() and len(value) < 4000:
                 new.set(name, value)
         if tag in ("text", "tspan"):
+            size = re.match(r"[\d.]+", new.get("font-size", ""))
+            if size or tag == "text":                               # readable on a phone
+                new.set("font-size", str(max(50.0, float(size[0]) if size and size[0].count(".") < 2 else 0)))
             new.text, new.tail = el.text, el.tail if tag == "tspan" else None
         for child in el:
             kept = copy(child, depth + 1)
