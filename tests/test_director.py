@@ -131,3 +131,14 @@ def test_the_ai_drawing_is_made_safe_attached_and_timed():
     assert art.design(scenes, "Rice", lambda p: {"shots": [{"line": 0, "svg": svg}]}, lambda *_: None) == (1, 1)
     shot = d.build_shots(scenes, d.a.segments(scenes), [0.0], [], 6.0)[0]
     assert shot["kind"] == "drawing" and 0 < shot["drawing"]["pieces"][1]["born"] <= 5.0
+
+
+def test_one_screen_scene_does_not_bring_back_the_old_look(monkeypatch):
+    used = []
+    monkeypatch.setattr(d, "edited", lambda scenes, *x, **kw: used.append([s["layout"] for s in scenes]) or "new")
+    monkeypatch.setattr(d.a, "render", lambda *x, **kw: "old")
+    scenes = [{"layout": "terminal", "items": []}, {"layout": "steps", "items": []}]
+    monkeypatch.setitem(d.LOOK, "visuals", "mix")
+    assert d.draw(scenes, "o", "a") == "new" and used == [["checklist", "steps"]] and scenes[0]["layout"] == "terminal"
+    monkeypatch.setitem(d.LOOK, "visuals", "terminal")
+    assert d.draw(scenes, "o", "a") == "old"
