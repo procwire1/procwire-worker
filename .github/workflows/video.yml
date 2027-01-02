@@ -61,4 +61,10 @@ jobs:
           COVERR_API_KEY: ${{ secrets.COVERR_API_KEY }}
           ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
           ONLY_USER_ID: ${{ inputs.user_id }}
-        run: python director.py
+        run: python art_test.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: art-test
+          path: out
+          retention-days: 3
