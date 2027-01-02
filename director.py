@@ -660,8 +660,10 @@ def tell_owner(text, send=radar.telegram):
 
 
 def draw(scenes, out_path, assets, **kw):
-    """The edited look; the plain renderer for pitch and terminal videos, or if this one fails."""
-    if not any(s["layout"] in a.OWN_LAYOUTS for s in scenes):
+    """The edited look. The plain renderer only if the user chose pitch or computer screen visuals, or if this one fails."""
+    if LOOK.get("visuals") not in ("pitch", "terminal"):
+        # the AI may still call a scene "terminal" or "pitch": that must not switch the whole video to the old look
+        scenes = [{**s, "layout": "checklist"} if s["layout"] in a.OWN_LAYOUTS else s for s in scenes]
         try:
             return edited(scenes, out_path, assets, **kw)
         except wc.Cancelled:

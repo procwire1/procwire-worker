@@ -168,7 +168,8 @@ def test_drawings_appear_when_their_sentence_starts():
     assert a.timeline(a.segments(sc), [0.0, 1.0, 2.0], 3.0, sc)[0] == (0.0, 3.0, {0: 0.2, 1: 2.0})
 
 
-def test_animated_video_needs_no_stock_key(tmp_path):
+def test_animated_video_needs_no_stock_key(tmp_path, monkeypatch):
+    monkeypatch.setattr(v, "LEAST_SHARE", 0)      # the sample script is only four words
     db = db_for({"topics": ["A"], "style": "animated", "aspect": "16:9"}, keys={})
     seen = {}
 
@@ -183,6 +184,20 @@ def test_animated_video_needs_no_stock_key(tmp_path):
           ai=lambda m, p, k: SCENES, send=lambda *x: ([], []))
     job = db.rows("video_jobs")[0]
     assert job["status"] == "ready" and job["aspect"] == "16:9" and seen["script"] == "Lead in. One. Two." and len(seen["scenes"]) == 1
+
+
+def test_a_one_sentence_script_is_asked_again_and_then_refused():
+    asked = []
+
+    def short_then_full(model, prompt, key):
+        asked.append(model)
+        say = "One short sentence." if len(asked) == 1 else " ".join(["word"] * 60) + "."
+        return {"scenes": [{"layout": "statement", "items": [{"say": say, "label": "x"}]}]}
+
+    plan = v.write_scenes({"length": 60}, ["a", "b"], "k", "T", [], [], short_then_full)
+    assert asked == ["a", "b"] and len(plan["script"].split()) == 60
+    with pytest.raises(RuntimeError, match="too short"):
+        v.write_scenes({"length": 60}, ["a"], "k", "T", [], [], lambda *x: {"scenes": [{"items": [{"say": "Hi."}]}]})
 
 
 def test_animation_settings_reach_the_renderer(tmp_path):

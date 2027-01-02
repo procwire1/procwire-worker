@@ -40,6 +40,7 @@ KEEP_PER_USER, KEEP_DAYS = 3, 7
 DASHBOARD = "https://app.procwire.com/video/videos"
 
 WORDS = {30: 70, 60: 150, 90: 220}
+LEAST_SHARE = 0.4        # a script under this share of the wanted words is a broken answer, not a short video
 ASPECTS = ("9:16", "16:9", "1:1")
 STYLES = ("clips", "animated", "rss")
 VISUALS = {"people": "Draw a person (set 'pose') for every item. Do not use the pitch or terminal layouts.",
@@ -437,14 +438,20 @@ def write_scenes(config, models, key, topic, leads, done, ai=None):
     prompt = build_scene_prompt(config, topic, text(config.get("_script"), 3000), leads, done)
     ask = ai or (lambda m, p, k: ask_gemini(m, p, k, system=SCENE_SYSTEM, schema=SCENE_SCHEMA))
     own = text(config.get("_script"), 3000)
-    for _ in range(2):  # the user's own words: one more try if the AI changed them
-        got = keypool.run(models, key, lambda model, k: ask(model, prompt, k))
+    least = 0 if own else int(WORDS.get(config.get("length"), 70) * LEAST_SHARE)
+    for n in range(2 if own else 3):  # one more try if the AI changed the user's own words, or wrote far too little
+        turn = n % len(models) if models and not own else 0                   # a short answer: ask another model first
+        got = keypool.run(models[turn:] + models[:turn], key, lambda model, k: ask(model, prompt, k))
         scenes = animate.scenes_from(got.get("scenes"))
         if said(animate.narration(scenes)) != said(own):      # the user's own words, repeats included, are left alone
             scenes = animate.no_repeats(scenes)
         changed = bool(own) and said(animate.narration(scenes)) != said(own)
-        if scenes and not changed:
+        words = len(animate.narration(scenes).split())
+        print(f"  script: {words} words in {len(scenes)} scenes")
+        if scenes and not changed and words >= least:
             break
+    if scenes and len(animate.narration(scenes).split()) < least:
+        raise RuntimeError("the AI wrote a script that is far too short. Please press Run now again")
     if not scenes:
         raise RuntimeError("the AI did not return the scenes")
     return {"topic": topic or text(got.get("topic"), 300), "script": animate.narration(scenes)[:3000], "terms": [],
