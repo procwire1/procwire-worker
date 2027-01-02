@@ -16,6 +16,7 @@ import wave
 from array import array
 
 import animate as a
+import artist
 import composer
 import keypool
 import visuals as vis
@@ -442,7 +443,7 @@ def shot_cta(k, c, d, s, t, ink, accent):
 
 SHOTS = {"hook": shot_hook, "number": shot_number, "flow": shot_flow, "orbit": shot_orbit, "clock": shot_clock,
          "money": shot_money, "chain": shot_chain, "think": shot_think, "cta": shot_cta,
-         "intro": lambda *x: shot_roadmap(*x, False), "recap": lambda *x: shot_roadmap(*x, True), **vis.SHOTS, "compose": composer.compose}
+         "intro": lambda *x: shot_roadmap(*x, False), "recap": lambda *x: shot_roadmap(*x, True), **vis.SHOTS, "compose": composer.compose, "drawing": artist.show}
 
 
 def build_shots(scenes, parts, starts, words, total):
@@ -454,6 +455,7 @@ def build_shots(scenes, parts, starts, words, total):
     shots = []
     for k, (s, it, begin) in enumerate(zip(steps, items, starts)):
         art = it.get("art") if it else scenes[parts[k][0]].get("art")
+        drawing = it.get("drawing") if it else scenes[parts[k][0]].get("drawing")
         end = starts[k + 1] if k + 1 < len(starts) else total
         tokens = s["line"].split()
         times = a.token_times(tokens, [w for w in words if begin - 0.01 <= w[0] < end], begin, end)
@@ -463,7 +465,9 @@ def build_shots(scenes, parts, starts, words, total):
             cut = begin + min(1.6, (end - begin) * 0.34)
             shots.append({**s, "kind": "number", "begin": begin, "seconds": cut - begin})
             begin = cut
-        if art and s["kind"] not in ("intro", "recap", "cta"):     # the art director's own scene for this line
+        if drawing and s["kind"] != "cta":                              # the AI's own illustration of this line
+            s.update(kind="drawing", drawing=artist.timed(drawing, tokens, times, begin, end))
+        elif art and s["kind"] not in ("intro", "recap", "cta"):     # the art director's own scene for this line
             s.update(kind="compose", art=composer.timed(art, tokens, times, begin, end))
         elif s["kind"] in vis.SHOTS:
             s["parts"] = picture_parts(it, icon, times, tokens, begin, end)
@@ -595,7 +599,11 @@ def edited(scenes, out_path, assets, voice="en-US-AriaNeural", rate="+0%", subti
                 age = max(0.0, t - s["begin"])
                 theme = (n + s["theme"]) % len(THEMES)
                 _, ink, accent = THEMES[theme]
-                canvas = kit.background(theme, n, s["backdrop"])
+                if s["kind"] == "drawing":                                      # the colours the drawing was made for
+                    bg, ink, accent = s["drawing"]["colours"][:3]
+                    canvas = Image.new("RGB", (kit.W, kit.H), rgb(bg))
+                else:
+                    canvas = kit.background(theme, n, s["backdrop"])
                 SHOTS[s["kind"]](kit, canvas, ImageDraw.Draw(canvas), s, age, ink, accent)
                 zoom = 0.045 * min(1.0, age / max(1.0, s["seconds"]))          # the slow camera push
                 if zoom > 0.002:
@@ -681,18 +689,20 @@ SCRIPT_RULE = ("Write it like a good short video, not like an article read aloud
 
 
 def direct_art(plan, config, models, key, ai=None):
-    """The second AI call: a scene for every line. Without it the video is still made with the ready-made pictures."""
+    """The AI draws a scene for every line. Lines it misses keep the ready-made pictures, and the owner is told."""
+    def ask(prompt):
+        call = ai or (lambda m, p, k: v.ask_gemini(m, p, k, system=artist.SYSTEM, schema=artist.SCHEMA))
+        return keypool.run(models, key, lambda model, k: call(model, prompt, k))
+
     try:
-        lines = [line for _, _, line in a.segments(plan["scenes"])]
-        ask = ai or (lambda m, p, k: v.ask_gemini(m, p, k, system=composer.SYSTEM, schema=composer.SCHEMA))
-        prompt = composer.prompt(plan.get("topic") or "", lines)
-        got = keypool.run(models, key, lambda model, k: ask(model, prompt, k))
-        print(f"  scenes designed for {composer.attach(plan['scenes'], got)} of {len(lines)} lines")
+        drawn, lines = artist.design(plan["scenes"], plan.get("topic") or "", ask)
     except wc.Cancelled:
         raise
     except Exception as ex:  # noqa: BLE001
-        print(f"  no designed scenes: {type(ex).__name__}")
-        tell_owner(f"Video Maker: scene design failed ({type(ex).__name__}). Ready-made pictures were used.")
+        print(f"  no drawings: {type(ex).__name__}")
+        drawn, lines = 0, len(a.segments(plan["scenes"]))
+    if drawn < lines:
+        tell_owner(f"Video Maker: the AI drew only {drawn} of {lines} scenes. Ready-made pictures were used for the rest.")
     return plan
 
 

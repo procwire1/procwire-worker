@@ -109,7 +109,7 @@ def test_designed_scenes_stay_on_the_stage_without_overlapping():
         assert all(abs(x - x2) > 1 or abs(y - y2) > 1 for x2, y2, _ in spots[i + 1:])
 
 
-def test_a_failed_scene_design_still_leaves_a_video(monkeypatch):
+def test_a_failed_drawing_request_still_leaves_a_video_and_tells_the_owner(monkeypatch):
     told = []
     monkeypatch.setattr(d, "tell_owner", told.append)
     plan = {"topic": "t", "scenes": _scenes({"say": "Hello there.", "label": "Hi", "icon": "bulb"})}
@@ -117,4 +117,17 @@ def test_a_failed_scene_design_still_leaves_a_video(monkeypatch):
     def broken(model, prompt, key):
         raise ValueError("no")
 
-    assert d.direct_art(plan, {}, ["m"], "k", broken) is plan and "art" not in plan["scenes"][0]["items"][0] and told
+    assert d.direct_art(plan, {}, ["m"], "k", broken) is plan and "drawing" not in plan["scenes"][0]["items"][0] and told
+
+
+def test_the_ai_drawing_is_made_safe_attached_and_timed():
+    art = d.artist
+    svg = ('<svg viewBox="0 0 1000 1000"><script>x()</script><g data-move="fly"><rect x="1" y="1" width="9" height="9" onload="x()" '
+           'fill="url(http://e.vil)"/><image href="http://e.vil/a.png"/></g><g data-word="rice" data-move="rise"><circle r="9"/></g></svg>')
+    pieces = art.clean(svg)
+    assert [p[1] for p in pieces] == ["pop", "rise"] and not any(w in p[2] for p in pieces for w in ("vil", "onload", "script", "image"))
+    assert art.clean("<svg><g/></svg>") is None and art.clean("not svg") is None
+    scenes = _scenes({"say": "Rinse the rice now.", "label": "Rice", "icon": "bulb"})
+    assert art.design(scenes, "Rice", lambda p: {"shots": [{"line": 0, "svg": svg}]}, lambda *_: None) == (1, 1)
+    shot = d.build_shots(scenes, d.a.segments(scenes), [0.0], [], 6.0)[0]
+    assert shot["kind"] == "drawing" and 0 < shot["drawing"]["pieces"][1]["born"] <= 5.0
