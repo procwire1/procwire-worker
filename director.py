@@ -692,7 +692,8 @@ def direct_art(plan, config, models, key, ai=None):
     """The AI draws a scene for every line. Lines it misses keep the ready-made pictures, and the owner is told."""
     def ask(prompt):
         call = ai or (lambda m, p, k: v.ask_gemini(m, p, k, system=artist.SYSTEM, schema=artist.SCHEMA))
-        return keypool.run(models, key, lambda model, k: call(model, prompt, k))
+        best = sorted(models, key=lambda m: "lite" in m)          # drawing needs the stronger models first
+        return keypool.run(best, key, lambda model, k: call(model, prompt, k))
 
     try:
         drawn, lines = artist.design(plan["scenes"], plan.get("topic") or "", ask)
