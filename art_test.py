@@ -1,6 +1,8 @@
 """Branch art-test only: draw two sample scripts with the real Gemini and voice, and keep the videos. No database writes."""
+import base64
 import json
 import os
+import zlib
 
 import animate as a
 import director as d
@@ -38,3 +40,11 @@ for name, lines in TESTS.items():
         json.dump(plan["scenes"], f)
     d.edited(plan["scenes"], os.path.abspath(f"out/{name}.mp4"), os.environ["PW_ASSETS"], colour="#ffd60a", music="calm")
     print("made", name)
+    print("DRAWINGS", name, base64.b64encode(zlib.compress(json.dumps(plan["scenes"]).encode(), 9)).decode())
+    token, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("ADMIN_CHAT_ID")
+    if token and chat:
+        try:
+            v.send_video(token, chat, f"out/{name}.mp4", f"TEST ONLY, not live: {name} drawn by the AI")
+            print("sent to Telegram", name)
+        except Exception as ex:
+            print("  Telegram failed:", type(ex).__name__)
