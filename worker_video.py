@@ -422,6 +422,7 @@ def build_scene_prompt(config, topic, own_script, leads, done):
         "in steps. 'tone' is good, bad or plain. The scene's own 'say' is a very short lead-in of at most 8 words, or empty; "
         "leave it empty in the first scene. 'kicker' is an optional small title, 'heading' at most 4 words. Labels, headings and "
         "'say' are in the narration's language. Keep every sentence short (at most 14 words). "
+        "Never write the same sentence twice: a scene's 'say' must not repeat the words of any item. "
         "'cues': the picture changes every few words, so for each item give 2 to 4 cues, each a 'word' copied exactly from its "
         "'say' and an 'icon' from the list that shows what is being said at that word. Use different icons.")
     if config.get("anim_visuals") in VISUALS:
@@ -438,6 +439,8 @@ def write_scenes(config, models, key, topic, leads, done, ai=None):
     for _ in range(2):  # the user's own words: one more try if the AI changed them
         got = keypool.run(models, key, lambda model, k: ask(model, prompt, k))
         scenes = animate.scenes_from(got.get("scenes"))
+        if said(animate.narration(scenes)) != said(own):      # the user's own words, repeats included, are left alone
+            scenes = animate.no_repeats(scenes)
         changed = bool(own) and said(animate.narration(scenes)) != said(own)
         if scenes and not changed:
             break

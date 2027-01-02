@@ -23,3 +23,14 @@ def test_the_add_on_adds_the_list_rule_to_the_ai_prompt(monkeypatch):
     d.install()
     assert "never skip a number" in d.v.build_scene_prompt({}, "t", "", [], [])
     assert "never skip a number" not in d.v.build_scene_prompt({}, "t", "My words.", [], [])
+
+
+def test_nothing_is_ever_drawn_with_a_negative_size():
+    assert all(d.bounce(x / 1000) >= 0 for x in range(0, 1001))
+
+
+def test_a_sentence_written_twice_is_said_once():
+    end = "Read the full post. The link is in the description."
+    scenes = [{"say": "APIs connect your apps.", "items": [{"say": "APIs connect your apps."}]},
+              {"say": "", "items": [{"say": end}]}, {"say": end, "items": [{"say": "Yes."}]}]
+    assert d.a.narration(d.a.no_repeats(scenes)) == f"APIs connect your apps. {end} Yes."

@@ -11,6 +11,7 @@ import random
 import re
 import subprocess
 import tempfile
+import traceback
 import wave
 from array import array
 
@@ -124,7 +125,7 @@ def ease(x):
 
 def bounce(x):
     x = min(1.0, max(0.0, x))
-    return 1 + 2.7 * (x - 1) ** 3 + 1.7 * (x - 1) ** 2
+    return max(0.0, 1 + 2.7 * (x - 1) ** 3 + 1.7 * (x - 1) ** 2)    # at 0 the sum is just below 0, which Pillow refuses to draw
 
 
 class Kit:
@@ -607,7 +608,8 @@ def draw(scenes, out_path, assets, **kw):
         except wc.Cancelled:
             raise
         except Exception as ex:  # noqa: BLE001
-            print(f"  edited look failed, using the plain one: {type(ex).__name__}")
+            at = traceback.extract_tb(ex.__traceback__)[-1]          # no message: this log is public
+            print(f"  edited look failed, using the plain one: {type(ex).__name__} in {at.name}, line {at.lineno}")
     return a.render(scenes, out_path, assets, **kw)
 
 

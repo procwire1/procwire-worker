@@ -130,6 +130,32 @@ def segments(scenes):
     return out
 
 
+def no_repeats(scenes):
+    """The AI sometimes writes a sentence twice (a scene's lead-in and again as its item). Say each sentence once."""
+    def split(line):
+        return [(s, tuple(re.findall(r"\w+", s.lower()))) for s in re.split(r"(?<=[.!?])\s+", line) if s]
+    heard, out = set(), []
+
+    def fresh(line, later=()):
+        kept = []
+        for sentence, key in split(line):
+            if len(key) < 3 or (key not in heard and key not in later):     # short ones ("Yes.") may come again
+                kept.append(sentence)
+                heard.add(key)
+        return " ".join(kept)
+
+    for sc in scenes:
+        say = fresh(sc["say"], {key for it in sc["items"] for _, key in split(it["say"])})
+        items = []
+        for it in sc["items"]:
+            line = fresh(it["say"])
+            if line or not it["say"]:
+                items.append({**it, "say": line})
+        if say or any(i["say"] for i in items):
+            out.append({**sc, "say": say, "items": items})
+    return out
+
+
 def narration(scenes):
     return " ".join(t for _, _, t in segments(scenes))
 
