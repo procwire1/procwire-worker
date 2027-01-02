@@ -16,6 +16,8 @@ import wave
 from array import array
 
 import animate as a
+import visuals as vis
+import radar
 import worker_common as wc
 import worker_video as v
 
@@ -46,8 +48,8 @@ def step_of(line):
     return (n, line[m.end():]) if n else (None, line)
 
 
-def plan(lines, labels):
-    """One dict per spoken line: kind, step number, total, titles of its list."""
+def plan(lines, labels, wanted=()):
+    """One dict per spoken line: kind, step number, total, titles of its list. `wanted` is the AI's (visual, parts) per line."""
     out, lists = [], []
     for i, (line, label) in enumerate(zip(lines, labels)):
         n, rest = step_of(line)
@@ -76,8 +78,11 @@ def plan(lines, labels):
             kind = "cta"
         elif i == 0:
             kind = "hook"
+        elif i < len(wanted) and vis.usable(*wanted[i]) and not (s.get("kind") in ("intro", "recap") and wanted[i][0] == "spotlight"):
+            kind = wanted[i][0]
         else:
-            kind = s.get("kind") or next((name for name, pattern in TOPICS if re.search(pattern, low) and name != used), None)
+            words = step_of(s["line"])[1].lower()          # "Second, ..." is a number, not a unit of time
+            kind = s.get("kind") or next((name for name, pattern in TOPICS if re.search(pattern, words) and name != used), None)
             kind = kind or next(x for x in (("flow", "orbit", "hook") if i % 2 else ("orbit", "flow", "hook")) if x != used)
         s["kind"] = used = kind
     return out
@@ -221,20 +226,13 @@ class Kit:
             r = 15 * self.u
             d.ellipse((x - r, y - r, x + r, y + r), fill=rgb(colour), outline=rgb(WHITE), width=int(5 * self.u))
 
-    def background(self, theme, seed):
+    def background(self, theme, seed, style="blobs"):
         from PIL import Image, ImageDraw
-        key = ("bg", theme, seed % 3)
+        key = ("bg", theme, seed % 3, style)
         if key not in self.cache:
             base, ink, accent = THEMES[theme]
             im = Image.new("RGB", (self.W, self.H), rgb(base))
-            d = ImageDraw.Draw(im, "RGBA")
-            rnd = random.Random(seed % 3 + theme * 7)
-            for _ in range(5):
-                x, y, r = rnd.uniform(0, self.W), rnd.uniform(0, self.H), rnd.uniform(0.15, 0.45) * self.W
-                d.ellipse((x - r, y - r, x + r, y + r), fill=rgb(accent) + (18,))
-            for x in range(30, self.W, int(72 * self.u)):
-                for y in range(30, self.H, int(72 * self.u)):
-                    d.ellipse((x, y, x + 5, y + 5), fill=rgb(ink) + (28,))
+            vis.backdrop(ImageDraw.Draw(im, "RGBA"), style, self.W, self.H, ink, accent, seed % 3 + theme * 7)
             self.cache[key] = im
         return self.cache[key].copy()
 
@@ -423,26 +421,45 @@ def shot_cta(k, c, d, s, t, ink, accent):
 
 SHOTS = {"hook": shot_hook, "number": shot_number, "flow": shot_flow, "orbit": shot_orbit, "clock": shot_clock,
          "money": shot_money, "chain": shot_chain, "think": shot_think, "cta": shot_cta,
-         "intro": lambda *x: shot_roadmap(*x, False), "recap": lambda *x: shot_roadmap(*x, True)}
+         "intro": lambda *x: shot_roadmap(*x, False), "recap": lambda *x: shot_roadmap(*x, True), **vis.SHOTS}
 
 
 def build_shots(scenes, parts, starts, words, total):
     """The edit: [{kind, begin, seconds, line, tokens, times, nodes, ...}]. A numbered step opens with its number card."""
     items = [scenes[n]["items"][i] if i is not None else None for n, i, _ in parts]
-    steps = plan([line for _, _, line in parts], [it["label"] if it else "" for it in items])
+    steps = plan([line for _, _, line in parts], [it["label"] if it else "" for it in items],
+                 [(it.get("visual", ""), it.get("parts", [])) if it else ("", []) for it in items])
+    style = vis.look(" ".join(line for _, _, line in parts))
     shots = []
     for k, (s, it, begin) in enumerate(zip(steps, items, starts)):
         end = starts[k + 1] if k + 1 < len(starts) else total
         tokens = s["line"].split()
         times = a.token_times(tokens, [w for w in words if begin - 0.01 <= w[0] < end], begin, end)
         icon = it["icon"] if it else a.pick_icon(s["line"])
-        s.update(tokens=tokens, times=times, icon=icon, nodes=nodes(s["line"], it["cues"] if it else [], icon, times, tokens))
+        s.update(style, tokens=tokens, times=times, icon=icon, nodes=nodes(s["line"], it["cues"] if it else [], icon, times, tokens))
         if s["step"]:
             cut = begin + min(1.6, (end - begin) * 0.34)
             shots.append({**s, "kind": "number", "begin": begin, "seconds": cut - begin})
             begin = cut
+        if s["kind"] in vis.SHOTS:
+            s["parts"] = picture_parts(it, icon, times, tokens, begin, end)
         shots.append({**s, "begin": begin, "seconds": end - begin})
     return shots
+
+
+def picture_parts(item, icon, times, tokens, begin, end):
+    """(icon, label, seconds into the shot when it appears): on its spoken word if it has one, else evenly spread."""
+    out, used, said_at = [], set(), {re.sub(r"\W+", "", w.lower()): at for w, at in zip(tokens, times)}
+    labels, chosen = item["parts"], item.get("part_icons", [])
+    for i, label in enumerate(labels):
+        even = i * min(0.8, max(0.15, (end - begin) * 0.6 / len(labels)))
+        heard = next((said_at[w] for w in re.findall(r"\w+", label.lower()) if w in said_at), None)
+        born = even if heard is None else min(max(heard - begin, 0), even + 0.3)
+        picture = next((x for x in [chosen[i] if i < len(chosen) else None, a.pick_icon(label, default=None), icon if not i else None, "bulb", "target", "circle-check",
+                                    "puzzle", "star", "flag"] if x and x not in used))
+        used.add(picture)
+        out.append((picture, label.upper(), born))
+    return out
 
 
 def sound_effects(audio, folder, shots, total, rate=22050):
@@ -552,9 +569,9 @@ def edited(scenes, out_path, assets, voice="en-US-AriaNeural", rate="+0%", subti
                     n, before = n + 1, last
                 s = shots[n]
                 age = max(0.0, t - s["begin"])
-                theme = n % len(THEMES)
+                theme = (n + s["theme"]) % len(THEMES)
                 _, ink, accent = THEMES[theme]
-                canvas = kit.background(theme, n)
+                canvas = kit.background(theme, n, s["backdrop"])
                 SHOTS[s["kind"]](kit, canvas, ImageDraw.Draw(canvas), s, age, ink, accent)
                 zoom = 0.045 * min(1.0, age / max(1.0, s["seconds"]))          # the slow camera push
                 if zoom > 0.002:
@@ -569,7 +586,7 @@ def edited(scenes, out_path, assets, voice="en-US-AriaNeural", rate="+0%", subti
                     kit.put(canvas, kit.text(f"{s['step']}. {s['titles'][s['step'] - 1]}", 48 * kit.u, ink, kit.W * 0.85), kit.W / 2, kit.H * 0.115)
                 last = canvas.copy()
                 if before is not None and age < 0.24:                          # the cut from the previous shot
-                    p, kind, new = ease(age / 0.24), n % 3, canvas
+                    p, kind, new = ease(age / 0.24), (n + s["cut"]) % 3, canvas
                     canvas = before.copy()
                     if kind == 0:
                         canvas.paste(before, (int(-kit.W * p), 0))
@@ -600,6 +617,16 @@ def edited(scenes, out_path, assets, voice="en-US-AriaNeural", rate="+0%", subti
     return out_path
 
 
+def tell_owner(text, send=radar.telegram):
+    """So that a fallback is seen, not only written in a log."""
+    token, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("ADMIN_CHAT_ID")
+    if token and chat:
+        try:
+            send(token, chat, text)
+        except Exception:  # noqa: BLE001 - the video still has to be made
+            print("  could not send the alert")
+
+
 def draw(scenes, out_path, assets, **kw):
     """The edited look; the plain renderer for pitch and terminal videos, or if this one fails."""
     if not any(s["layout"] in a.OWN_LAYOUTS for s in scenes):
@@ -610,13 +637,16 @@ def draw(scenes, out_path, assets, **kw):
         except Exception as ex:  # noqa: BLE001
             at = traceback.extract_tb(ex.__traceback__)[-1]          # no message: this log is public
             print(f"  edited look failed, using the plain one: {type(ex).__name__} in {at.name}, line {at.lineno}")
+            tell_owner(f"Video Maker: the new look failed ({type(ex).__name__} in {at.name}, line {at.lineno}). The old look was used.")
     return a.render(scenes, out_path, assets, **kw)
 
 
 # ---------- plugging in ----------
 LIST_RULE = ("If the narration lists signs, steps, tips or reasons, say the true total first, then give EVERY one its own item and "
              "its own sentence that starts with its number word ('First, ...', 'Second, ...', up to the total). Never split a list "
-             "into groups such as 'first three' and 'next three', and never skip a number. The item's 'label' names it in 1 to 3 words.")
+             "into groups such as 'first three' and 'next three', and never skip a number. The item's 'label' names it in 1 to 3 words. "
+             "Keep every item of a list in the source, even if the video gets longer than asked; a list longer than one scene holds "
+             "continues in the next scene.")
 
 
 def install():
@@ -628,7 +658,7 @@ def install():
 
     def build_scene_prompt(config, topic, own_script, leads, done):
         prompt = old_prompt(config, topic, own_script, leads, done)
-        return prompt if own_script else f"{prompt}\n\n{LIST_RULE}"
+        return f"{prompt}\n\n{vis.RULE}" if own_script else f"{prompt}\n\n{LIST_RULE}\n\n{vis.RULE}"
 
     v.animate_video, v.build_scene_prompt = animate_video, build_scene_prompt
 

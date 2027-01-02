@@ -34,3 +34,48 @@ def test_a_sentence_written_twice_is_said_once():
     scenes = [{"say": "APIs connect your apps.", "items": [{"say": "APIs connect your apps."}]},
               {"say": "", "items": [{"say": end}]}, {"say": end, "items": [{"say": "Yes."}]}]
     assert d.a.narration(d.a.no_repeats(scenes)) == f"APIs connect your apps. {end} Yes."
+
+
+def _scenes(*items):
+    return d.a.scenes_from([{"layout": "checklist", "heading": "H", "say": "", "items": list(items)}])
+
+
+def test_the_ai_picture_choice_is_kept_and_a_bad_one_falls_back():
+    scenes = _scenes({"say": "Hello there.", "label": "Hi", "icon": "bulb"},
+                     {"say": "Your app asks and the server answers.", "label": "Talk", "icon": "bulb", "visual": "exchange", "parts": ["App", "Server"]},
+                     {"say": "Second, it costs a lot.", "label": "Cost", "icon": "bulb", "visual": "stat", "parts": ["a lot"]})
+    parts = d.a.segments(scenes)
+    shots = d.build_shots(scenes, parts, [0.0, 3.0, 6.0], [], 9.0)
+    assert shots[1]["kind"] == "exchange" and [p[1] for p in shots[1]["parts"]] == ["APP", "SERVER"]
+    assert shots[-1]["kind"] == "money"          # no number to show, and "Second" is not read as a time word
+
+
+def test_every_picture_draws_at_any_moment():
+    from PIL import Image, ImageDraw
+
+    class Kit:
+        W, H, S, u, k, cx, cy = 1080, 1920, 1015, 1, None, 540, 825
+
+        def at(self, x, y):
+            return self.cx + (x - 0.5) * self.S, self.cy + (y - 0.5) * self.S
+
+        def text(self, *a, **k):
+            return None
+
+        icon = disc = text
+
+        def put(self, *a, **k):
+            pass
+
+    parts = [("bulb", "1 ONE", 0.0), ("star", "TWO", 0.5), ("flag", "THREE", 1.0), ("target", "FOUR", 1.5)]
+    for sketch in (True, False):
+        for name, draw in d.vis.SHOTS.items():
+            s = {"parts": parts[:d.vis.VISUALS[name][1]], "sketch": sketch, "mirror": sketch, "variant": 0}
+            for t in [0, 1e-9, 0.01] + [i / 30 for i in range(1, 120)]:
+                im = Image.new("RGB", (1080, 1920))
+                draw(Kit(), im, ImageDraw.Draw(im), s, t, "#ffffff", "#fca311")
+
+
+def test_two_scripts_get_different_looks_and_the_same_script_the_same():
+    looks = [d.vis.look(f"script number {i}") for i in range(20)]
+    assert d.vis.look("script number 3") == looks[3] and len({tuple(x.values()) for x in looks}) > 10

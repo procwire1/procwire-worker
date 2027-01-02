@@ -386,6 +386,7 @@ SCENE_SCHEMA = {"type": "OBJECT", "required": ["topic", "caption", "scenes"], "p
         "items": {"type": "ARRAY", "items": {"type": "OBJECT", "required": ["say", "label", "icon"], "properties": {
             "say": _S, "label": _S, "sub": _S, "icon": _S, "pose": _S, "mood": _S, "bubble": _S, "tone": _S,
             "move": {"type": "STRING", "enum": list(animate.MOVES)}, "code": _S,
+            "visual": _S, "parts": {"type": "ARRAY", "items": _S}, "part_icons": {"type": "ARRAY", "items": _S},
             "cues": {"type": "ARRAY", "items": {"type": "OBJECT", "required": ["word", "icon"], "properties": {"word": _S, "icon": _S}}}}}}}}}}}
 
 

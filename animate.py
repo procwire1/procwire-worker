@@ -111,6 +111,9 @@ def scenes_from(raw):
                           "mood": it.get("mood") if it.get("mood") in MOUTHS else "ok",
                           "bubble": clip(it.get("bubble"), 24), "tone": it.get("tone") if it.get("tone") in TONES else "plain",
                           "move": it.get("move") if it.get("move") in MOVES else "scan", "code": clip(it.get("code"), 34),
+                          "visual": clip(it.get("visual"), 20).lower(),
+                          "part_icons": [x if x in ICONS and x != "point" else "" for x in (it.get("part_icons") if isinstance(it.get("part_icons"), list) else [])[:4]],
+                          "parts": [p for p in (clip(x, 22) for x in (it.get("parts") if isinstance(it.get("parts"), list) else [])[:4]) if p],
                           "cues": [(clip(c.get("word"), 30), c["icon"]) for c in (it.get("cues") if isinstance(it.get("cues"), list) else [])[:8]
                                    if isinstance(c, dict) and c.get("icon") in ICONS and c.get("icon") != "point"]})
         scene = {"layout": layout, "kicker": clip(sc.get("kicker"), 28), "heading": clip(sc.get("heading"), 36),
