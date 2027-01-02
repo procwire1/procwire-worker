@@ -1,3 +1,4 @@
+import pytest
 import director as d
 
 
@@ -79,3 +80,41 @@ def test_every_picture_draws_at_any_moment():
 def test_two_scripts_get_different_looks_and_the_same_script_the_same():
     looks = [d.vis.look(f"script number {i}") for i in range(20)]
     assert d.vis.look("script number 3") == looks[3] and len({tuple(x.values()) for x in looks}) > 10
+
+
+def test_a_designed_scene_is_cleaned_attached_and_timed_to_its_words():
+    co = d.composer
+    scenes = _scenes({"say": "Rinse the rice then boil it.", "label": "Rice", "icon": "bulb"})
+    answer = {"shots": [{"line": 0, "setting": "moon", "things": [
+        {"kind": "icon", "icon": "bowl", "x": 500, "y": -4, "word": "rice", "move": "fly"},
+        {"kind": "icon", "icon": "flame", "x": 40, "y": 40, "word": "boil", "size": "big"},
+        {"kind": "word", "x": 1, "y": 1}], "links": [{"a": 0, "b": 1}, {"a": 0, "b": 7}]}, {"line": 9, "things": []}]}
+    assert co.attach(scenes, answer) == 1
+    art = scenes[0]["items"][0]["art"]
+    assert art["setting"] == "plain" and len(art["things"]) == 2 and art["links"] == [(0, 1, "")]
+    assert art["things"][0]["x"] == 100 and art["things"][0]["move"] == "pop"
+    shot = d.build_shots(scenes, d.a.segments(scenes), [0.0], [], 6.0)[0]
+    born = [t["born"] for t in shot["art"]["things"]]
+    said = dict(zip(shot["tokens"], shot["times"]))
+    assert shot["kind"] == "compose" and born[1] <= 0.25 and born[0] == pytest.approx(said["rice"], abs=0.01)
+    assert co.clean({"things": []}) is None and co.clean("nonsense") is None
+
+
+def test_designed_scenes_stay_on_the_stage_without_overlapping():
+    co = d.composer
+    things = co.clean({"things": [{"kind": "icon", "icon": "sun", "label": "Same", "x": 50, "y": 50} for _ in range(5)]})["things"]
+    spots = co.layout(things, 1000, 540, 825)
+    for i, (x, y, r) in enumerate(spots):
+        assert 40 - 1 <= x - r and x + r <= 1040 + 1
+        assert all(abs(x - x2) > 1 or abs(y - y2) > 1 for x2, y2, _ in spots[i + 1:])
+
+
+def test_a_failed_scene_design_still_leaves_a_video(monkeypatch):
+    told = []
+    monkeypatch.setattr(d, "tell_owner", told.append)
+    plan = {"topic": "t", "scenes": _scenes({"say": "Hello there.", "label": "Hi", "icon": "bulb"})}
+
+    def broken(model, prompt, key):
+        raise ValueError("no")
+
+    assert d.direct_art(plan, {}, ["m"], "k", broken) is plan and "art" not in plan["scenes"][0]["items"][0] and told

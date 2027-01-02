@@ -299,17 +299,12 @@ def definition(k, c, d, s, t, ink, accent):
 def stat(k, c, d, s, t, ink, accent):
     parts = _parts(s, t, 2)
     value = parts[0][2]
-    m = re.search(r"\d+(?:[.,]\d+)?", value)
-    number = m.group(0)
-    counted = float(number.replace(",", ".")) * ease(t / 1.1)
-    places = len(re.split(r"[.,]", number)[1]) if re.search(r"[.,]", number) else 0
-    shown = value[:m.start()] + (number if t >= 1.1 else f"{counted:.{places}f}") + value[m.end():]
     cx, cy = k.at(0.5, 0.42)
     r = k.S * 0.38
     if r * spring(t) >= 30:
         g = r * spring(t)
         d.arc((cx - g, cy - g, cx + g, cy + g), -90, -90 + 360 * ease(t / 1.3), fill=_rgb(accent), width=int(44 * k.u))
-    k.put(c, k.text(shown, k.S * 0.2, ink, k.S * 0.62), cx, cy, spring(t - 0.05))
+    k.put(c, k.text(value, k.S * 0.2, ink, k.S * 0.62), cx, cy, spring(t - 0.05))
     if len(parts) > 1:
         _word(k, c, parts[1][2], *k.at(0.5, 0.9), 0.08, ink, 0.94, t - 0.6)
     for n in range(10):

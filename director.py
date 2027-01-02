@@ -16,6 +16,8 @@ import wave
 from array import array
 
 import animate as a
+import composer
+import keypool
 import visuals as vis
 import radar
 import worker_common as wc
@@ -157,15 +159,34 @@ class Kit:
         from PIL import Image, ImageDraw
         key = ("text", value, int(size), colour, int(width or 0), weight)
         if key not in self.cache:
-            f = self.font(size, weight)
-            while width and f.getlength(value) > width and size > 16:
-                size -= 3
-                f = self.font(size, weight)
+            rows, f = self.fit(str(value), size, width, weight)
             up, down = f.getmetrics()
-            im = Image.new("RGBA", (max(1, int(f.getlength(value)) + 8), up + down + 8))
-            ImageDraw.Draw(im).text((4, 4), value, font=f, fill=rgb(colour))
+            im = Image.new("RGBA", (max(1, int(max(f.getlength(r) for r in rows)) + 8), (up + down) * len(rows) + 8))
+            d = ImageDraw.Draw(im)
+            for n, row in enumerate(rows):
+                d.text(((im.width - f.getlength(row)) / 2, 4 + (up + down) * n), row, font=f, fill=rgb(colour))
             self.cache[key] = im
         return self.cache[key]
+
+    def fit(self, value, size, width, weight=900):
+        """(rows, font): shrink to fit, but below a readable size break into lines instead."""
+        least = min(size, 44 * self.u)
+        f = self.font(size, weight)
+        while width and f.getlength(value) > width and size - 3 >= least:
+            size -= 3
+            f = self.font(size, weight)
+        rows = [value]
+        if width and f.getlength(value) > width:
+            rows = []
+            for word in value.split():
+                if rows and f.getlength(rows[-1] + " " + word) <= width:
+                    rows[-1] += " " + word
+                else:
+                    rows.append(word)
+            while max(f.getlength(r) for r in rows) > width and size > 16:      # one very long word
+                size -= 3
+                f = self.font(size, weight)
+        return rows, f
 
     def svg(self, key, body):
         if key not in self.cache:
@@ -421,7 +442,7 @@ def shot_cta(k, c, d, s, t, ink, accent):
 
 SHOTS = {"hook": shot_hook, "number": shot_number, "flow": shot_flow, "orbit": shot_orbit, "clock": shot_clock,
          "money": shot_money, "chain": shot_chain, "think": shot_think, "cta": shot_cta,
-         "intro": lambda *x: shot_roadmap(*x, False), "recap": lambda *x: shot_roadmap(*x, True), **vis.SHOTS}
+         "intro": lambda *x: shot_roadmap(*x, False), "recap": lambda *x: shot_roadmap(*x, True), **vis.SHOTS, "compose": composer.compose}
 
 
 def build_shots(scenes, parts, starts, words, total):
@@ -432,6 +453,7 @@ def build_shots(scenes, parts, starts, words, total):
     style = vis.look(" ".join(line for _, _, line in parts))
     shots = []
     for k, (s, it, begin) in enumerate(zip(steps, items, starts)):
+        art = it.get("art") if it else scenes[parts[k][0]].get("art")
         end = starts[k + 1] if k + 1 < len(starts) else total
         tokens = s["line"].split()
         times = a.token_times(tokens, [w for w in words if begin - 0.01 <= w[0] < end], begin, end)
@@ -441,7 +463,9 @@ def build_shots(scenes, parts, starts, words, total):
             cut = begin + min(1.6, (end - begin) * 0.34)
             shots.append({**s, "kind": "number", "begin": begin, "seconds": cut - begin})
             begin = cut
-        if s["kind"] in vis.SHOTS:
+        if art and s["kind"] not in ("intro", "recap", "cta"):     # the art director's own scene for this line
+            s.update(kind="compose", art=composer.timed(art, tokens, times, begin, end))
+        elif s["kind"] in vis.SHOTS:
             s["parts"] = picture_parts(it, icon, times, tokens, begin, end)
         shots.append({**s, "begin": begin, "seconds": end - begin})
     return shots
@@ -454,7 +478,7 @@ def picture_parts(item, icon, times, tokens, begin, end):
     for i, label in enumerate(labels):
         even = i * min(0.8, max(0.15, (end - begin) * 0.6 / len(labels)))
         heard = next((said_at[w] for w in re.findall(r"\w+", label.lower()) if w in said_at), None)
-        born = even if heard is None else min(max(heard - begin, 0), even + 0.3)
+        born = even if heard is None else min(max(heard - begin, 0), max(0.0, end - begin - 1.0))      # never before it is said
         picture = next((x for x in [chosen[i] if i < len(chosen) else None, a.pick_icon(label, default=None), icon if not i else None, "bulb", "target", "circle-check",
                                     "puzzle", "star", "flag"] if x and x not in used))
         used.add(picture)
@@ -649,8 +673,37 @@ LIST_RULE = ("If the narration lists signs, steps, tips or reasons, say the true
              "continues in the next scene.")
 
 
+SCRIPT_RULE = ("Write it like a good short video, not like an article read aloud. Open with a real moment or problem the viewer "
+               "knows, not a definition or 'in this video'. Follow one main idea from start to end, and say why something matters "
+               "before how it works. Turn abstract words into concrete examples that can be seen. Use one comparison at most and "
+               "keep it. Do not announce structure ('here are four reasons') except where a numbered list is required. Vary the "
+               "length of sentences. End on what the viewer gains or can do next. Use only facts you were given.")
+
+
+def direct_art(plan, config, models, key, ai=None):
+    """The second AI call: a scene for every line. Without it the video is still made with the ready-made pictures."""
+    try:
+        lines = [line for _, _, line in a.segments(plan["scenes"])]
+        ask = ai or (lambda m, p, k: v.ask_gemini(m, p, k, system=composer.SYSTEM, schema=composer.SCHEMA))
+        prompt = composer.prompt(plan.get("topic") or "", lines)
+        got = keypool.run(models, key, lambda model, k: ask(model, prompt, k))
+        print(f"  scenes designed for {composer.attach(plan['scenes'], got)} of {len(lines)} lines")
+    except wc.Cancelled:
+        raise
+    except Exception as ex:  # noqa: BLE001
+        print(f"  no designed scenes: {type(ex).__name__}")
+        tell_owner(f"Video Maker: scene design failed ({type(ex).__name__}). Ready-made pictures were used.")
+    return plan
+
+
 def install():
-    old_animate, old_prompt = v.animate_video, v.build_scene_prompt
+    old_animate, old_prompt, old_write = v.animate_video, v.build_scene_prompt, v.write_scenes
+
+    def write_scenes(config, models, key, topic, leads, done, ai=None, art_ai=None):
+        plan = old_write(config, models, key, topic, leads, done, ai)
+        if config.get("anim_visuals") not in ("pitch", "terminal") and (ai is None or art_ai):
+            direct_art(plan, config, models, key, art_ai)
+        return plan
 
     def animate_video(config, job_id, check_cancel, progress, assets=None, draw=draw):
         LOOK["visuals"] = config.get("anim_visuals") or ""
@@ -658,9 +711,9 @@ def install():
 
     def build_scene_prompt(config, topic, own_script, leads, done):
         prompt = old_prompt(config, topic, own_script, leads, done)
-        return f"{prompt}\n\n{vis.RULE}" if own_script else f"{prompt}\n\n{LIST_RULE}\n\n{vis.RULE}"
+        return f"{prompt}\n\n{vis.RULE}" if own_script else f"{prompt}\n\n{SCRIPT_RULE}\n\n{LIST_RULE}\n\n{vis.RULE}"
 
-    v.animate_video, v.build_scene_prompt = animate_video, build_scene_prompt
+    v.animate_video, v.build_scene_prompt, v.write_scenes = animate_video, build_scene_prompt, write_scenes
 
 
 if __name__ == "__main__":
